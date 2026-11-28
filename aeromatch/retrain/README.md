@@ -57,3 +57,28 @@ INITIAL_COARSE="$COARSE_EPOCHS/epoch-01.pt"
 The run saves paired weights for every epoch under `epochs/`, optimizer state in `last.pt`, and the selected pair as `best-coarse.pt` and `best-fine.pt`. Use `--resume` with the same full run settings and output directory to resume from `last.pt`. The 3,259 original validation and test windows form the pooled validation set used for checkpoint selection, calibration, and the final comparison. The reported localization metrics describe this validation pool.
 
 For a run created with a different copy of the training script, pass that exact file to `summarize-joint.py --runner` to verify its recorded checksum.
+
+## V3 joint retraining on the revised split
+
+The v3 experiment uses ten whole training drives and five whole validation drives from the revised proposal. The training split has 4,692 indexed windows. The validation split has 1,540 windows across Turnpike, Turnpike Flat, Meadows, Figure 8, and Gupta. The split manifest records every drive and its geographic overlap. It omits the two short drives and has no test set.
+
+Start both matchers from fresh weights because some v3 validation drives contributed to v2 training. Keep the image backbones fixed and reuse the original stride-eight window geometry and verified non-PCA caches. The ground cache retains all 1,024 ResNet-101 channels, and the aerial cache retains all 768 DINOv2 register patch channels. The preparation tool links the selected archives and writes ground metadata for the new split.
+
+Use the existing BEVLoc Python environment and set `V2_INDEX`, `V2_AERIAL`, and `V2_VERIFIED` to the verified v2 window index, aerial cache, and fully checksummed ground-cache workspace. Set `MAP` and `RELEASED` to the original raster and released model checkpoint. Run from the v3 branch's repository root.
+
+```bash
+PY=${PYTHON:-python}
+TOOLS=aeromatch/retrain/joint_tools
+OUT=output/retrained_v3_joint_new_data
+mkdir -p "$OUT"
+
+"$PY" "$TOOLS/prepare-new-split.py" --index "$V2_INDEX" --ground-dir "$V2_VERIFIED/ground" --aerial-dir "$V2_AERIAL" --cache-manifest "$V2_VERIFIED/cache.sha256" --cache-report "$V2_VERIFIED/cache-verified.json" --out "$OUT/input"
+
+V3_INPUTS=(--repo . --index "$OUT/input/windows.json" --ground-dir "$OUT/input/ground" --aerial-dir "$V2_AERIAL" --split-receipt "$OUT/input/split-manifest.json" --map "$MAP" --released-checkpoint "$RELEASED" --device cuda --workers 8)
+"$PY" "$TOOLS/train-joint-v3.py" "${V3_INPUTS[@]}" --pilot --out "$OUT/pilot"
+"$PY" "$TOOLS/train-joint-v3.py" "${V3_INPUTS[@]}" --out "$OUT/run"
+```
+
+The pilot times 50 optimizer steps and scores validation loss. The full run performs ten joint epochs with equal coarse retrieval and fine pose loss weights. It reports both recall rules, NLL, effective rank, and the black-image, permuted, released, and random controls on train and validation every epoch. The checkpoint pair for pose scoring comes from the minimum validation joint loss. The report also records the best validation same-cell Recall@10 epoch and the v2 qualification and stopping criteria.
+
+The run updates `loss-curves.png` and `RUN-SUMMARY.md` after each epoch. It saves paired model weights under `epochs/` and optimizer state in `last.pt`. Use `--resume` with the same training invocation to continue from `last.pt`. The final document reports the selected pair's validation pose metrics and the weights and reports are checksummed in `results.sha256`.
