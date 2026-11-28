@@ -42,6 +42,7 @@ class VoxelsSumming(torch.autograd.Function):
         indices = torch.cumsum(mask, 0)
         indices[mask] -= 1
 
+
         output_grad = grad_x[indices]
 
         return output_grad, None, None
@@ -216,7 +217,9 @@ class BEVLiftNet(nn.Module):
 
         # Un project image coordinates then transform points to be in the egoframe
         pix_locs_all_cams = pix_locs_all_cams.permute(0, 2, 1).float()
-        pts3d = depths.view(B*N, 1, H*W) * torch.bmm(K, pix_locs_all_cams)
+        valid_depth = torch.isfinite(depths) & (depths > 0)
+        safe_depths = torch.where(valid_depth, depths, torch.zeros_like(depths))
+        pts3d = safe_depths.view(B*N, 1, H*W) * torch.bmm(K, pix_locs_all_cams)
         pts3d_homog = torch.cat((pts3d, torch.ones((pts3d.shape[0], 1, pts3d.shape[2]), device=pts3d.device)), dim=1).float()
         ptscam = torch.bmm(E, pts3d_homog)
         ptsego = torch.bmm(T, ptscam)[:, :3]
@@ -245,7 +248,7 @@ class BEVLiftNet(nn.Module):
         msk = \
         ((gx >= 0) & (gx < self.grid_size_pix[0])) & \
         ((gy >= 0) & (gy < self.grid_size_pix[1])) & \
-        ((gz >= 0) & (gz < self.grid_size_pix[2]))
+        ((gz >= 0) & (gz < self.grid_size_pix[2])) & valid_depth.reshape(B*N, H*W)
         # print(f"Num Projected: {torch.sum(msk)}")
 
         # Mask out grid locations and features that are beyond the extent

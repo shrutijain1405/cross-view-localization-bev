@@ -17,6 +17,7 @@ class AeroBEVNetBase(nn.Module):
         super().__init__()
         self.encoder = None
         self.fe = None
+        self.scale_byte_inputs = False
 
         # Preprocessing 
         self.preprocess = v2.Compose([
@@ -39,7 +40,9 @@ class AeroBEVNetBase(nn.Module):
         """
         Forward Pass to receive the encoding
      """
-        x = self.preprocess(x).to("cuda")
+        if self.scale_byte_inputs and not x.is_floating_point():
+            x = x.float() / 255
+        x = self.preprocess(x).to(self.fc_a.weight.device)
         # return self.embed_a(self.fe.get_feature_maps(x.unsqueeze(1), (224,224)))
         return self.embed_a(self.fe.get_feature_maps(x.unsqueeze(1)))
     

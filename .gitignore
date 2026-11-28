@@ -1,0 +1,6 @@
+/assets/
+/output/
+/models/*.ckpt
+__pycache__/
+.pytest_cache/
+*.pyc

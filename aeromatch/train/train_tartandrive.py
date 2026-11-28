@@ -18,24 +18,24 @@ if __name__ == "__main__":
 
     # Create argument parser
     parser = argparse.ArgumentParser("TartanDrive Trainer", None, "TartanDriver Trainer for BEVLoc")
-    parser.add_argument("-s", "--settings", default="aeromatch/config/tartandrive_settings_lowmem.json")
+    parser.add_argument("-s", "--settings", default="aeromatch/config/pilot_baseline.json")
     args = parser.parse_args()
 
     # Get settings for dataset
     tartan_drive_settings = read_settings_file(args.settings)
+    tartan_drive_settings["training"]["rgb_aerial_inputs"] = True
     
-    #* Create BEVLoc and pass in all the relevant modules
-    bev_loc = BEVLoc(tartan_drive_settings)
-    # BEVLoc.load_from_checkpoint("/home/chris/dev/tartan-aeromatch/models/ResNetFine.ckpt", tartan_drive_settings=tartan_drive_settings)
-
     #* Parse a file to what is wanted for our PyTorch dataset
     train_dir = tartan_drive_settings["training"]["train_split"]
     val_dir   = tartan_drive_settings["training"]["val_split"]
-    test_dir  = tartan_drive_settings["training"]["test_split"]
     train_traj_dirs     = [f"{train_dir}/{fp}" for fp in os.listdir(train_dir) if os.path.isdir(f"{train_dir}/{fp}")]
-    train_drive_dataset = TartanDrive(train_traj_dirs, bev_loc.get_aero_bev(), tartan_drive_settings)
     val_traj_dirs       = [f"{val_dir}/{fp}" for fp in os.listdir(val_dir) if os.path.isdir(f"{val_dir}/{fp}")]
-    val_drive_dataset   = TartanDrive(val_traj_dirs, bev_loc.get_aero_bev(), tartan_drive_settings)
+    depth_dir = tartan_drive_settings["sensor"].get("depth_dir", "depth_left")
+    if not val_traj_dirs or any(not os.path.isdir(os.path.join(run, depth_dir)) for run in val_traj_dirs):
+        parser.error(f"Validation needs prepared {depth_dir}. Use the cached trainer for a prepared run holdout.")
+    bev_loc = BEVLoc(tartan_drive_settings)
+    train_drive_dataset = TartanDrive(train_traj_dirs, bev_loc.get_aero_bev(), tartan_drive_settings)
+    val_drive_dataset = TartanDrive(val_traj_dirs, bev_loc.get_aero_bev(), tartan_drive_settings)
     print(f"Number of Training Trajectories in Dataset: {len(train_traj_dirs)}")
 
     # Path specifics
@@ -64,6 +64,6 @@ if __name__ == "__main__":
     )
 
     # Fit the model
-    trainer.fit(bev_loc, train_dataloaders=train_loader)
+    trainer.fit(bev_loc, train_dataloaders=train_loader, val_dataloaders=val_loader)
     trainer.save_checkpoint("training.ckpt")
     torch.cuda.empty_cache()

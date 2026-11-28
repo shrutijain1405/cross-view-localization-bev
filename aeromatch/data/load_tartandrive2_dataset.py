@@ -81,8 +81,8 @@ class TartanDrive(Dataset):
         self.Ns = []
         for traj_path in self.traj_paths:
             traj_files = self.import_traj(traj_path)
-            color_imgs = len(traj_files[DataFields.COLOR_IMG])
-            depth_imgs = len(traj_files[DataFields.DEPTH_LEFT])
+            color_imgs = sum(f.endswith((".png", ".jpg")) for f in traj_files[DataFields.COLOR_IMG])
+            depth_imgs = sum(f.endswith(".npy") for f in traj_files[DataFields.DEPTH_LEFT])
             self.Ns.append(np.min(np.array([color_imgs, depth_imgs])))
             self.generators.append(self.create_generator_for_traj(traj_files))
 
@@ -200,8 +200,12 @@ class TartanDrive(Dataset):
 
                             # Convert disparity image to depth image
                             f = img.shape[1]/self.color_img_size[1] * self.sensor_sett["K"][0][0]
-                            depth_img = disparity_to_depth(img, f, self.sensor_sett["bl_m"])
-                            depth_img = cv2.resize(depth_img, (512,384))
+                            depth_img = np.zeros_like(img, dtype=np.float32)
+                            np.divide(f * self.sensor_sett["bl_m"], img, out=depth_img, where=np.isfinite(img) & (img > 0))
+                            # FIX: invalid disparity (0) gives inf depth. Bilinear resize then mixes inf/0 with valid
+                            # depths and makes NaN or false mid-range points. Set them to 0 and use nearest resize.
+                            depth_img[~np.isfinite(depth_img)] = 0.0
+                            depth_img = cv2.resize(depth_img, (512,384), interpolation=cv2.INTER_NEAREST)
 
                             # Peform depth filtering based on sensor settings
                             msk = (depth_img > self.sensor_sett["max_depth"]) | (depth_img < self.sensor_sett["min_depth"])
@@ -226,6 +230,8 @@ class TartanDrive(Dataset):
             # Only yield if it has all elements
             out_dict = \
             {
+                "source_index": torch.tensor(i, dtype=torch.long),
+                "image_timestamp": torch.tensor(img_ts[i], dtype=torch.float64),
                 "traj_num":   entry[0],         #* Trajectory id of the sequence
                 "gps_odom":   entry[1].double(), #* Robot GNSS pose, velocity
                 "color_img":  entry[4].double(), #* FPV color image at ground truth location
@@ -294,6 +300,9 @@ class TartanDrive(Dataset):
         for field in self.data_fields:
             # Process the trajectory
             dir = f"{traj_root}/{field.value}"
+            # Added: the disparity folder can come from the settings (e.g. "depth_left_sgbm" from our SGBM script)
+            if field == DataFields.DEPTH_LEFT:
+                dir = f"{traj_root}/{self.sensor_sett.get('depth_dir', field.value)}"
             if field.value in ["height_map", "depth_left"]:
                 files = sorted([os.path.join(dir, f) for f in os.listdir(dir) if f.endswith("txt") or f.endswith("npy")])
             elif field.value == "tartanvo_odom" or field.value == "super_odom":

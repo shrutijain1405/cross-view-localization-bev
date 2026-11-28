@@ -12,6 +12,7 @@ import random
 from aeromatch.models.aerial_networks import AeroBEVNet
 from aeromatch.features.encoding import Backbone
 from aeromatch.utils.cv import quaternion_to_yaw
+from aeromatch.utils.map_bounds import crop_status
 
 def calculate_curr_gps(gps_ref_loc_deg, displacement_m):
     """
@@ -154,7 +155,7 @@ class AeroBEVNetWrapper(nn.Module):
     This is wrapper around all aerial processing in general.
     """
     def __init__(self, img_path, vrt_path = None, backbone = "dino-b", grid_size = None, crop_size = (200, 200), 
-                 feat_size = None, embedding_size = None, origin = None, resolution = None, src_EPSG=32617, device = "cpu"):
+                 feat_size = None, embedding_size = None, origin = None, resolution = None, src_EPSG=32617, device = "cpu", rgb_inputs=False):
         """
         Initialize the object.
 
@@ -180,7 +181,11 @@ class AeroBEVNetWrapper(nn.Module):
             b = Backbone.eDINO_G
 
         # Class variables
-        self.img         = cv2.imread(img_path)
+        self.img = cv2.imread(img_path)
+        if self.img is None:
+            raise FileNotFoundError(f"Could not read aerial map: {img_path}")
+        if rgb_inputs:
+            self.img = cv2.cvtColor(self.img, cv2.COLOR_BGR2RGB)
         self.crop_size   = crop_size
         self.grid_size   = grid_size 
         self.prior_loc   = None
@@ -194,6 +199,8 @@ class AeroBEVNetWrapper(nn.Module):
         else:
             self.aero_net_fine   = AeroBEVNet(feat_size, embedding_size, grid_size, b)
 
+        self.aero_net_coarse.scale_byte_inputs = rgb_inputs
+        self.aero_net_fine.scale_byte_inputs = rgb_inputs
         self.device = device
     
     def set_prior_loc_gps(self, gps):
@@ -274,6 +281,9 @@ class AeroBEVNetWrapper(nn.Module):
         else:
             crop_size = self.crop_size
         half_sz   = np.array(crop_size) // 2
+
+        if mode != "3DoF_Single" and not crop_status((img_loc_x, img_loc_y), crop_size, self.img.shape)["available"]:
+            return None
 
         # Extract the chip depending on the mode, see function comment for details
         chip = None
@@ -476,6 +486,10 @@ class AeroBEVNetWrapper(nn.Module):
         specific_cells = self.aero_net_fine.forward(aerial_tchw)
         return general_cells, specific_cells, fine_map_cells, map_locs, gt_map_locs
 
+    def search_crop_status(self):
+        center = self.extract_img_locs_from_en(self.prior_loc[0], self.prior_loc[1])
+        return crop_status(center, self.crop_size, self.img.shape)
+
     def divide_fine_map_grid(self, gps_locs, grid_size, padding, yaw_deg = 0.0):
         # Use prior location and (maybe) yaw angle to search whithin the grid
         prior_x, prior_y = self.extract_img_locs_from_en(self.prior_loc[0], self.prior_loc[1])
@@ -496,6 +510,8 @@ class AeroBEVNetWrapper(nn.Module):
         # Extract out coarse chips from the map
         self.grid_cells_coarse = []
         map_locs = []
+        if map_chip is None:
+            return None, None, gt_img_locs
         for i in range(padding, map_chip.shape[0]-padding-grid_size[0]//2, grid_size[0]//2):
             for j in range(padding, map_chip.shape[1]-padding-grid_size[1]//2, grid_size[1]//2):
                 chip = map_chip[i:i+grid_size[0], j:j+grid_size[1]]

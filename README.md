@@ -40,3 +40,7 @@ pip install GDAL==$(gdal-config --version) --global-option=build_ext --global-op
 poetry install
 ```
 
+
+## Baseline retraining
+
+The [BEVLoc retraining guide](aeromatch/retrain/README.md) covers dataset preparation, feature caching and coarse matcher evaluation on TartanDrive 2.0.

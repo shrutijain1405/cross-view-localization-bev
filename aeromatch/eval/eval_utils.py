@@ -1,8 +1,10 @@
 # Third Party
 import numpy as np
+from pathlib import Path
 from pyquaternion import Quaternion
 import rospy
 from geometry_msgs.msg import PoseStamped
+from aeromatch.eval.metrics import same_cell_hits
 
 # In House
 
@@ -37,6 +39,11 @@ class MetricCalculator:
             self.tp[k_i] = 0
             self.fp[k_i] = 0
         self.traj_saver = TrajectorySaver()
+        # Added for the baseline report
+        self.tp_cell = {k_i: 0 for k_i in k}  # paper definition: a top-k match in the same grid cell as GT
+        self.frames = 0                        # coarse frames evaluated (one per batch)
+        self.gps_priors = 0                    # times the prior was reset to GPS
+        self.reg_factors = 0                   # registration factors added to the factor graph
 
     def process_pose(self, traj_num, pose_type, stamp, pose):
         self.traj_saver.save_pose(traj_num, pose_type, stamp, pose)
@@ -66,6 +73,10 @@ class MetricCalculator:
             dist_pix = (k_matches.reshape(k,2)-gt_loc.reshape(1,2))
             dist    = np.linalg.norm(dist_pix, axis=1)
             res     = np.any(dist <= target_dist) # one grid cell away
+            # Paper (Sec. IV-B1): "one of the k predictions landing in the same grid cell as the ground truth"
+            half = self.grid_size[0] / 2
+            if same_cell_hits(corr_top_k, gt_loc, self.grid_size[0], [k])[str(k)]:
+                self.tp_cell[k] += 1
 
             # Increment counters
             if res == True:
@@ -93,6 +104,24 @@ class MetricCalculator:
         """
         pass
 
+    def summary(self, mpp):
+        """Results for one run. Errors in meters use the map resolution `mpp` (m/px)."""
+        n = self.frames
+        e = np.array(self.errors, dtype=float)
+        e = e[np.isfinite(e)]
+        return {
+            "frames": n,
+            "fine_valid": int(len(e)),
+            "gps_priors": self.gps_priors,
+            "reg_factors": self.reg_factors,
+            "recall_cell": {k: self.tp_cell[k] / n if n else None for k in self.k},
+            "recall_code": {k: self.tp[k] / n if n else None for k in self.k},
+            "fine_err_px_mean": float(e.mean()) if len(e) else None,
+            "fine_err_m_mean": float(e.mean() * mpp) if len(e) else None,
+            "fine_err_m_rmse": float(np.sqrt((e ** 2).mean()) * mpp) if len(e) else None,
+            "fine_err_m_median": float(np.median(e) * mpp) if len(e) else None,
+        }
+
     def get_recall(self):
         """
         Return current value for recall
@@ -106,8 +135,8 @@ class MetricCalculator:
         return out
     
     def print(self):
-        print(f"RMSE (pix): {np.array(self.errors).mean()}")
-        print(f"Coarse Recall: {self.get_recall()}")
+        print(f"Fine-match RMSE (pixels): {np.sqrt(np.mean(np.square(self.errors))) if self.errors else None}")
+        print(f"Same-cell coarse recall: {self.summary(1.0)['recall_cell']}")
 
 class TrajectorySaver:
     def __init__(self):
@@ -127,7 +156,7 @@ class TrajectorySaver:
 
         # Book-keeping
         if self.traj_num[key] != traj_num:
-            self.trajs[str(traj_num)][key] = []
+            self.trajs[key][str(traj_num)] = []
             self.traj_num[key] = traj_num
 
         # Add the pose
@@ -170,7 +199,7 @@ class TrajectorySaver:
     def write_bag(self, name):
         import rosbag
         print("Writing Bags")
-        with rosbag.Bag(f"{self.out_dir}/{name}.bag", 'w') as bag:
+        with rosbag.Bag(str(Path(self.out_dir) / f"{name}.bag"), 'w') as bag:
             for k, v in self.trajs.items():
                 type = k
                 for traj_num, data in v.items(): 

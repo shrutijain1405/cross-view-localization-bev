@@ -65,6 +65,7 @@ class Matcher:
             # Add the relevant chips
             locs_fine = []
             chips_fine = []
+            weights_fine = []
             step = 5
             for best_match_idx, best_match in enumerate(best_coarse_matches_yaw):
                 for r in range(best_match[1]-self.grid_h_half, best_match[1]+self.grid_h_half, step):
@@ -73,6 +74,7 @@ class Matcher:
                         if chip.shape[0] == self.grid_h_half*2 and chip.shape[1] == self.grid_w_half*2:
                             locs_fine.append(torch.tensor([c,r]))
                             chips_fine.append(torch.tensor(chip))
+                            weights_fine.append(self.weights[best_match_idx])
 
             # Fine Matching
             best_fine_corr  = []
@@ -90,7 +92,7 @@ class Matcher:
                 locs_sub = locs_fine.detach().cpu().numpy() - np.array([self.coarse_crop_size[1]//2, self.coarse_crop_size[0]//2]).reshape(1,2)
                 T = yaw_to_T_w_h(dθ * np.pi/180, self.coarse_crop_size[0], self.coarse_crop_size[1]) 
                 locs_fine = (T[:2, :2] @ locs_sub.T) + T[:2, -1].reshape(2,1)
-                corr_fine = corr_fine.detach().cpu().numpy().flatten() * self.weights[best_match_idx]
+                corr_fine = corr_fine.detach().cpu().numpy().flatten() * np.asarray(weights_fine)
                 i=0
                 for x, y in locs_fine.T:
                     x = int(x)
@@ -131,6 +133,6 @@ class Matcher:
             largest_component_index = np.argmax(stats[1:, cv2.CC_STAT_AREA]) + 1
             best = centroids[largest_component_index]
         else:
-            best = np.unravel_index(np.argmax(positive), (positive.shape[0], positive.shape[1]))
-        best = np.array([best[1], best[0]])
+            row, col = np.unravel_index(np.argmax(positive), positive.shape)
+            best = np.array([col, row])
         return positive, final_corr, best, prob_map

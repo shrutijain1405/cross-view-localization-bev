@@ -7,6 +7,7 @@ from pyquaternion import Quaternion
 
 # In House
 from aeromatch.utils.cv import quaternion_to_yaw, yaw_to_T
+from aeromatch.utils.uncertainty import pose2_registration_covariance
 from roboteye.ground_robot import GroundRobot
 
 # Noise Models
@@ -70,8 +71,8 @@ class SE3VOFactorGraph():
         We included them as factors to capture the noise
         """
         # Propegate VO
-        self.R = rel_rot * self.R
         self.t += self.R.rotate(gtsam.Point3(x=loc[0], y=loc[1], z=loc[2]))
+        self.R = self.R * rel_rot
     
         # Insert initial
         pose = gtsam.Pose3(self.R, self.t)
@@ -153,9 +154,8 @@ class SE2VOFactorGraph():
         """
 
         # Propegate VO
-        self.yaw = (self.yaw + rel_rot + np.pi) % (2*np.pi)
-        self.yaw -= np.pi
         self.init_loc += gtsam.Rot2(self.yaw).rotate(gtsam.Point2(x=loc[0], y=loc[1]))
+        self.yaw = (self.yaw + rel_rot + np.pi) % (2*np.pi) - np.pi
     
         # Insert initial
         pose = gtsam.Pose2(x=self.init_loc[0], y=self.init_loc[1], theta=self.yaw)
@@ -280,7 +280,8 @@ class BEVLocFactorGraph(SE2VOFactorGraph):
 
         # Insert initial guess
         self.reg_pose_key = gtsam.symbol("r", self.counter)
-        reg_cov = gtsam.noiseModel.Diagonal.Sigmas([np.abs(reg_cov[1]), np.abs(reg_cov[0]), 0.1])
+        covariance = pose2_registration_covariance(reg_cov, theta)
+        reg_cov = gtsam.noiseModel.Gaussian.Covariance(covariance)
         pose = gtsam.Pose2(x=reg_mean[1], y=reg_mean[0], theta=theta)
         self.graph.add(gtsam.PriorFactorPose2(self.latest_pose_key, pose, reg_cov))
         self.values.update(self.latest_pose_key, pose)

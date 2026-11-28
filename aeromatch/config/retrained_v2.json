@@ -1,0 +1,88 @@
+{
+  "experiment": "bevloc-td2-v2-dinov2-reg-sgbm",
+  "map_file": "assets/map/gascola_utm17n_0.3mpp.jpg",
+  "vrt_file": "assets/map/gascola_utm17n_0.3mpp.vrt",
+  "out_path": "output/retrained_v2",
+  "checkpoint_out_path": "output/retrained_v2",
+  "model_ckpt_path": "models/bevloc-b=8-g=resnet101-a=dino-b-5.ckpt",
+  "sensor": {
+    "K": [
+      [
+        477.6049499511719,
+        0,
+        499.5
+      ],
+      [
+        0,
+        477.6049499511719,
+        252.0
+      ],
+      [
+        0,
+        0,
+        1
+      ]
+    ],
+    "bl_m": 0.2097,
+    "min_depth": 2.5,
+    "max_depth": 40,
+    "depth_dir": "depth_left_sgbm"
+  },
+  "training": {
+    "train_split": "../data/bevloc-td2-v2/train",
+    "val_split": "../data/bevloc-td2-v2/val",
+    "test_split": "../data/bevloc-td2-v2/test",
+    "device": "cuda",
+    "batch_size": 8,
+    "ground_backbone": "resnet101",
+    "aerial_backbone": "dino-b",
+    "img_feature_size": 64,
+    "bev_feature_size": 8,
+    "embedding_size": 256,
+    "map_padding": 16,
+    "strategy": "push",
+    "marginalize_height": "None",
+    "temporal_strategy": "multi",
+    "coarse_loss": "CosineGaussian",
+    "fine_loss_dist": "CosineGaussian",
+    "fine_loss_rot": "Cosine",
+    "mine_distance": true,
+    "mine_rotations": true,
+    "num_rots_fine": 1,
+    "pos_dist_chips": 8,
+    "neg_dist_chips": 32
+  },
+  "far_thresh_m": 3,
+  "coarse_crop_size": [
+    384,
+    384
+  ],
+  "grid_size": [
+    32,
+    32,
+    16
+  ],
+  "voxel_size": [
+    0.3,
+    0.3,
+    3.0
+  ],
+  "eval": {
+    "mode": "closed_loop",
+    "gps_prior_period_s": 10.0,
+    "frame_rate_hz": 10.0,
+    "subset_manifest": "../data/bevloc-td2-v2/manifest.json",
+    "matching_rate_hz": 5.0,
+    "max_frame_gap_s": 0.15,
+    "schedule_tolerance_s": 0.002,
+    "yaw_source": "gps_resets_then_vo",
+    "rpe_delta_s": 1.0,
+    "rpe_tolerance_s": 0.05,
+    "seed": 0,
+    "odometry_alignment": "original_row_pairing_with_initial_identity",
+    "uncertainty": "map_frame_east_north"
+  },
+  "retrain": {
+    "protocol": "v2"
+  }
+}

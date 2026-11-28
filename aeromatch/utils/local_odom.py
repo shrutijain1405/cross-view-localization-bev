@@ -26,10 +26,32 @@ class LocalOdomWrapper:
                                 rob_t = np.array([0.,0.,0.]),
                                 cob = COB.NED_TO_CAM)
 
+    def _relative_frames(self, poses, reference, template):
+        relative_poses = np.linalg.inv(poses[reference]) @ poses
+        frames = []
+        for pose in relative_poses:
+            robot = deepcopy(template)
+            robot.rob_pos = pose[:3, 3].copy()
+            robot.q = Quaternion(matrix=pose[:3, :3].T).normalised
+            frames.append(robot)
+        return frames
+
     def process(self, local_odom, cumulative=True):
-        # Set the most current orientation of the robot
-        # We need to cascade the transforms
         local_odom_np = local_odom.detach().cpu().numpy()
+        if cumulative:
+            if local_odom_np.ndim != 2 or local_odom_np.shape[0] == 0 or local_odom_np.shape[1] < 7:
+                raise ValueError("Cumulative odometry must contain at least one position and quaternion")
+            if not np.isfinite(local_odom_np[:, :7]).all():
+                raise ValueError("Cumulative odometry contains non-finite poses")
+            if np.any(np.linalg.norm(local_odom_np[:, 3:7], axis=1) == 0):
+                raise ValueError("Cumulative odometry contains a zero quaternion")
+            poses = np.tile(np.eye(4), (len(local_odom_np), 1, 1))
+            poses[:, :3, 3] = local_odom_np[:, :3]
+            for i, pose in enumerate(local_odom_np):
+                poses[i, :3, :3] = q_to_quat(pose[3:7]).normalised.rotation_matrix
+            return (self._relative_frames(poses, 0, self.ground_robot_forward),
+                    self._relative_frames(poses, -1, self.ground_robot_backward))
+
         ground_robots_relative_last  = [deepcopy(self.ground_robot_backward)]
         ground_robots_relative_first = [deepcopy(self.ground_robot_forward)]
 
@@ -43,39 +65,4 @@ class LocalOdomWrapper:
                 self.ground_robot_backward.q = new_q.inverse * self.ground_robot_backward.q
                 self.ground_robot_backward.rob_pos -= local_odom_np_i[:3]
                 ground_robots_relative_last.append(deepcopy(self.ground_robot_backward))
-        else:
-            # Last and first rotation and translation
-            last  = local_odom_np[-1]
-            first = local_odom_np[0]
-
-            # Relative translations
-            translations_rel_last   = local_odom_np[:, :3] - last[:3].reshape(1,3)
-            translations_rel_first  = local_odom_np[:, :3] - first[:3].reshape(1,3)
-
-            # Relative rotations
-            rot_rel_last = [Quaternion()]
-            rot_rel_first = [Quaternion()]
-            for i in range(1, local_odom_np.shape[0]):
-                rel_rot_forward = q_to_quat(local_odom_np[i, 3:7]) * q_to_quat(local_odom_np[0, 3:7]).inverse
-                rot_rel_first.append(rel_rot_forward)
-                
-                backward_idx = local_odom_np.shape[0]-1-i
-                rel_rot_backward = q_to_quat(local_odom_np[backward_idx, 3:7]) * q_to_quat(local_odom_np[-1, 3:7]).inverse
-                rot_rel_last.append(rel_rot_backward)
-
-            # Propegation
-            for i in range(local_odom.shape[0]-2, -1, -1):
-
-                # Find the relative transfrom, starting from last pose which was identity
-                self.ground_robot_backward.rob_pos = translations_rel_last[i]
-                self.ground_robot_backward.q = rot_rel_last[i]
-                ground_robots_relative_last.append(deepcopy(self.ground_robot_backward))
-
-            for i in range(1, local_odom.shape[0]):
-
-                # Forward
-                self.ground_robot_forward.rob_pos = translations_rel_first[i]
-                self.ground_robot_forward.q = rot_rel_first[i]
-                ground_robots_relative_first.append(deepcopy(self.ground_robot_forward))
-
         return ground_robots_relative_first, ground_robots_relative_last
