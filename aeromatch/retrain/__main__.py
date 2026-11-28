@@ -191,7 +191,7 @@ def evaluate_coarse(args):
         model, index, windows, args.ground_dir, aerial, ground["orientation"], device,
         args.eval_batch_size, args.workers, evaluation_seed(record["config"]["seed"], args.split), released=released,
         heading_error_degrees=record["config"]["rotation_degrees"], temperature=record["config"]["temperature"],
-        report_criteria=not v2 or args.split == "val",
+        report_criteria=not v2 or args.split == "val", nms_radius_px=args.nms_radius_px,
     )
     report["split"] = args.split
     report["released_comparator"] = None if released is None else released.identity
@@ -305,6 +305,8 @@ def main():
         command.set_defaults(run=run)
         if name == "eval-coarse":
             command.add_argument("--checkpoint", type=Path, required=True)
+            command.add_argument("--nms-radius-px", type=float, default=0,
+                                 help="Inference only: suppress cells within this many map pixels of a better cell (0 = off)")
             command.add_argument("--limit-windows", type=int)
             command.add_argument("--split", choices=("train", "val", "test"), default="val")
             continue
@@ -314,6 +316,8 @@ def main():
         command.add_argument("--eval-every", type=int, default=1, help="Score train and validation every N epochs")
         command.add_argument("--learning-rate", type=float, default=3e-4)
         command.add_argument("--patience", type=int, default=8)
+        command.add_argument("--selection-rule", choices=("code_rule", "same_cell"), default="code_rule",
+                             help="Validation Recall@10 hit rule for best.pt and early stopping")
         command.add_argument("--temperature", type=float, default=0.07)
         command.add_argument("--feature-dropout", type=float, default=0.1)
         command.add_argument("--loss", choices=("infonce", "cosine_gaussian"), default="infonce")
@@ -338,6 +342,8 @@ def main():
         command.set_defaults(run=run)
         if name != "train-fine":
             command.add_argument("--fine-checkpoint", type=Path, required=True)
+            command.add_argument("--nms-radius-px", type=float, default=0,
+                                 help="Inference only: non-maximum suppression radius for the coarse candidates (0 = off)")
             command.add_argument("--split", choices=("train", "val", "test"), default="val")
         if name == "eval-closed-loop":
             command.add_argument("--gps-period-s", type=float, default=10.0)

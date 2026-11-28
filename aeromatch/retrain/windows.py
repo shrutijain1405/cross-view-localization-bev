@@ -259,8 +259,10 @@ def validate_v2_index(index):
     if index["validation_holdout_run"] is not None or index["validation_spatial_buffer_m"] != 0:
         raise ValueError("The v2 protocol uses the official validation drives and reports their overlap")
     membership = index["source_membership"]
-    if len(membership["train"]) != 10 or len(membership["val"]) != 2 or len(membership["test"]) <= 3:
-        raise ValueError("The v2 protocol requires 10 training, 2 validation, and more than 3 test runs")
+    # 15 / 2 / 3 trajectories is the split size of the BEVLoc paper; 10 / 2 / more than 3 is the first v2 subset.
+    sizes = tuple(len(membership[split]) for split in ("train", "val", "test"))
+    if sizes != (15, 2, 3) and not (sizes[:2] == (10, 2) and sizes[2] > 3):
+        raise ValueError("The v2 protocol requires 15 training, 2 validation, and 3 test runs (or the first 10 / 2 / more than 3 subset)")
     if "turnpike_flat_2023-09-12-13-42-26" in membership["test"]:
         raise ValueError("The v2 test split excludes the Turnpike run")
     for split, runs in membership.items():
@@ -324,9 +326,21 @@ def build_window_index(settings, manifest, map_origin_xy, map_resolution_xy, map
             run_counts = counts[window["run"]]
             run_counts["spatial_buffer_windows"] = run_counts.get("spatial_buffer_windows", 0) + int(distance < spatial_buffer_m)
         windows["train"] = [window for window, distance in zip(windows["train"], distances) if distance >= spatial_buffer_m]
+    crop_radius_m = float((crop_size[0] / 2 + crop_size[0] / 3) * resolution[0] + options["max_translation_m"])
+    if cfg.get("remove_evaluation_windows_near_train") and windows["train"]:
+        # An evaluation crop must not overlap any training crop, so validation and test show unseen places only.
+        tree = cKDTree([window["utm_en"] for window in windows["train"]])
+        for split in ("val", "test"):
+            distances, _ = tree.query([window["utm_en"] for window in windows[split]], p=np.inf)
+            for window, distance in zip(windows[split], distances):
+                run_counts = counts[window["run"]]
+                run_counts["near_train_windows"] = run_counts.get("near_train_windows", 0) + int(distance < 2 * crop_radius_m)
+            windows[split] = [w for w, distance in zip(windows[split], distances) if distance >= 2 * crop_radius_m]
+        for run_counts in counts.values():
+            if "near_train_windows" in run_counts:
+                run_counts["kept_windows"] -= run_counts["near_train_windows"]
     if not all(windows.values()):
         raise ValueError("A cleaned training, validation or test split is empty")
-    crop_radius_m = float((crop_size[0] / 2 + crop_size[0] / 3) * resolution[0] + options["max_translation_m"])
     index = {
         "schema_version": 1,
         "subset_id": manifest.get("subset_id"),

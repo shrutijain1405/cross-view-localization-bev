@@ -88,6 +88,15 @@ def test_v2_rejects_both_close_centers_and_overlapping_crops():
         validate_v2_index(index)
     report["query_windows_with_possible_training_crop_overlap"] = 0
     validate_v2_index(index)
+    for sizes, accepted in (((15, 2, 3), True), ((15, 2, 5), False), ((10, 2, 3), False)):
+        membership = {split: [f"{split}-{i}" for i in range(n)] for split, n in zip(("train", "val", "test"), sizes)}
+        index.update(source_membership=membership,
+                     splits={split: [{"run": run} for run in runs] for split, runs in membership.items()})
+        if accepted:
+            validate_v2_index(index)
+        else:
+            with pytest.raises(ValueError, match="15 training, 2 validation, and 3 test"):
+                validate_v2_index(index)
 
 
 def test_v2_qualification_depends_on_black_released_and_rank():
@@ -105,3 +114,30 @@ def test_v2_qualification_depends_on_black_released_and_rank():
     assert not all(qualification_criteria(recall, comparisons, ranks, 200, v2=False).values())
     comparisons["black"]["one_sided_block_permutation_p"] = 0.01
     assert not qualification_criteria(recall, comparisons, ranks, 200, v2=True)["beats_black_p_below_0_01"]
+
+
+def test_joint_fine_loss_trains_the_shared_ground_encoder():
+    from aeromatch.retrain.fine import FineMatcher, _fine_loss
+    from aeromatch.retrain.model import CoarseMatcher
+
+    class Aerial:
+        channels = 6
+
+        def valid(self, xy, cell, heading_rad):
+            return np.ones(xy.shape[:-1], dtype=bool)
+
+        def sample(self, xy, cell, heading_rad, spatial_bins):
+            return np.random.default_rng(0).normal(size=(len(xy), self.channels * spatial_bins ** 2))
+
+    torch.manual_seed(0)
+    coarse = CoarseMatcher(ground_channels=8, aerial_channels=6, window_size=2, normalization="group", feature_dropout=0.0)
+    fine = FineMatcher(ground_dim=256 * 4, aerial_dim=6 * 4)
+    windows = [{"ground_truth_px": [100.0, 100.0], "heading_rad": 0.3}] * 2
+    arguments = (fine, coarse, windows, torch.arange(2), torch.randn(2, 2, 8, 32, 32), Aerial(), "north_up", 0.3, 6,
+                 np.random.default_rng(0), torch.device("cpu"))
+    loss, _ = _fine_loss(*arguments)
+    loss.backward()
+    assert coarse.conv1.weight.grad is None  # separate stage: the ground encoder gets no fine gradient
+    loss, _ = _fine_loss(*arguments, train_ground=True)
+    loss.backward()
+    assert coarse.conv1.weight.grad.abs().sum() > 0  # joint training: the fine loss reaches the ground encoder

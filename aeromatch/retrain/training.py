@@ -160,7 +160,8 @@ def qualification_criteria(recall, comparisons, ranks, window_count, *, v2):
 
 @torch.inference_mode()
 def evaluate(model, index, windows, ground_dir, aerial, orientation, device, batch_size, workers, seed,
-             released=None, released_scores=None, heading_error_degrees=15, report_criteria=True, temperature=0.07):
+             released=None, released_scores=None, heading_error_degrees=15, report_criteria=True, temperature=0.07,
+             nms_radius_px=0):
     model.eval()
     loader = make_loader(windows, ground_dir, batch_size, workers, device, black=True)
     if len(windows) < 2:
@@ -220,7 +221,8 @@ def evaluate(model, index, windows, ground_dir, aerial, orientation, device, bat
             scores["released_aerial_only"] = released.score(candidates_np, valid_np)
         for name, score in scores.items():
             for rule, matches in hits.items():
-                hit_data[name].setdefault(rule, []).append(ranked_hits(matches, score, valid_np))
+                hit_data[name].setdefault(rule, []).append(
+                    ranked_hits(matches, score, valid_np, candidates_np, nms_radius_px))
 
     merged = {
         name: {rule: {str(k): np.concatenate([batch[str(k)] for batch in batches])
@@ -269,6 +271,8 @@ def evaluate(model, index, windows, ground_dir, aerial, orientation, device, bat
         "same_cell_nll": nll_sum / nll_windows if nll_windows else None, "nll_windows": nll_windows,
         "per_run": per_run,
     }
+    if nms_radius_px > 0:
+        report["nms_radius_px"] = nms_radius_px  # the random baseline is always without NMS
     if not report_criteria:
         return report
 
@@ -410,9 +414,12 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
         "translation_metres": 0.0 if control else args.translation_metres, "smoke": args.smoke,
         "max_train_steps": args.max_train_steps, "negative_control": control,
         "released_comparator": None if released is None else released.identity,
+        "selection_rule": getattr(args, "selection_rule", "code_rule"),
     }
     if v2:
         config["protocol"] = "v2"
+    if not control:
+        config["joint_fine_negatives"] = 24
     if min(config["learning_rate"], config["temperature"]) <= 0:
         raise ValueError("Learning rate and temperature must be positive")
     run_dir = Path(run_dir)
@@ -431,10 +438,22 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
         model = CoarseMatcher(**architecture).to(device)
         record = {"history": [], "best_score": -1, "best_epoch": 0, "equal_black_epochs": 0,
                   "qualified_score": -1, "qualified_epoch": None}
+    # Coarse and fine are trained together with one summed loss, as in the released BEVLoc training.
+    fine = fine_loss = export_joint_fine = None
+    if not control:
+        from aeromatch.retrain.fine import FineMatcher, _fine_loss as fine_loss, export_joint_fine  # fine imports this module
+
+        fine_architecture = {"ground_dim": 256 * 4, "aerial_dim": aerial.channels * 4}
+        fine = FineMatcher(**fine_architecture).to(device)
+        if args.resume:
+            fine.load_state_dict(record["fine_weights"])
     start_epoch = len(record["history"])
     if record.get("stop_reason") is not None or start_epoch == args.epochs:
+        if fine is not None and (run_dir / "best.pt").exists() and not (run_dir / "fine.pt").exists():
+            export_joint_fine(index, ground_dir, ground, aerial, run_dir, args)
         return record["history"][-1]
-    optimizer = torch.optim.AdamW(model.parameters(), lr=config["learning_rate"], weight_decay=1e-4)
+    parameters = list(model.parameters()) + (list(fine.parameters()) if fine is not None else [])
+    optimizer = torch.optim.AdamW(parameters, lr=config["learning_rate"], weight_decay=1e-4)
     scaler = torch.cuda.amp.GradScaler(enabled=device.type == "cuda")
     if args.resume:
         optimizer.load_state_dict(record["optimizer"])
@@ -454,11 +473,14 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
         started = time.perf_counter()
         torch.manual_seed(args.seed + epoch)
         rng = np.random.default_rng(args.seed + epoch)
+        fine_rng = np.random.default_rng((args.seed + epoch, 1))  # own stream, so the fine negatives do not shift the coarse crop jitter
         loader = make_loader(train_windows, ground_dir, batch_size, args.workers, device,
                              shuffle=not control, drop_last=True, seed=args.seed + epoch)
         totals = {}
         seen = 0
         model.train()
+        if fine is not None:
+            fine.train()
         for step, (rows, bev) in enumerate(loader):
             n = len(rows)
             jitter = rng.uniform(-geometry.radius, geometry.radius, size=(n, 2))
@@ -477,6 +499,11 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
                 vicreg_weight=config["vicreg_weight"], objective=config["objective"], far_thresh_m=3.0,
                 normalize_variance=v2,
             )
+            if fine is not None:
+                losses["fine"], _ = fine_loss(fine, model, train_windows, rows, bev, aerial, orientation, geometry.mpp,
+                                              config["joint_fine_negatives"], fine_rng, device, train_ground=True)
+                losses["coarse"] = losses["loss"]
+                losses["loss"] = losses["coarse"] + losses["fine"]
             if not torch.isfinite(losses["loss"]):
                 raise FloatingPointError(f"Non-finite training loss at epoch {epoch + 1}, batch {step + 1}")
             scaler.scale(losses["loss"]).backward()
@@ -522,13 +549,16 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
                 (v2 or rank_held) and not (control or args.smoke or args.max_train_steps is not None)
             )
             metrics["released_comparator"] = config["released_comparator"]
-            real = metrics["recall"]["real"]["same_cell"]["10"]
-            if not v2:
+            # Checkpoint selection and early stopping use the released code's hit rule by default:
+            # a cell centre within one cell diagonal (45.25 px) of the true position.
+            real = metrics["recall"]["real"][config["selection_rule"]]["10"]
+            if not v2:  # the first protocol keeps its same-cell rules, as on main
+                same_cell = metrics["recall"]["real"]["same_cell"]["10"]
                 black = metrics["recall"]["black"]["same_cell"]["10"]
-                record["equal_black_epochs"] = record["equal_black_epochs"] + 1 if real == black else 0
-                qualified = metrics["passes_all_criteria"] and real > record["qualified_score"]
+                record["equal_black_epochs"] = record["equal_black_epochs"] + 1 if same_cell == black else 0
+                qualified = metrics["passes_all_criteria"] and same_cell > record["qualified_score"]
                 if qualified:
-                    record.update(qualified_score=real, qualified_epoch=epoch + 1)
+                    record.update(qualified_score=same_cell, qualified_epoch=epoch + 1)
             improved = real > record["best_score"]
             scored_without_improvement = 0 if improved else scored_without_improvement + 1
             if improved:
@@ -549,6 +579,10 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
         record.update(weights=model.state_dict(), optimizer=optimizer.state_dict(), scaler=scaler.state_dict(),
                       architecture=architecture, config=config, ground_cache=ground, aerial_cache=aerial.metadata,
                       stop_reason=stop)
+        if fine is not None:
+            record.update(fine_weights=fine.state_dict(), fine_architecture=fine_architecture)
+        (run_dir / "epochs").mkdir(exist_ok=True)
+        write_checkpoint(run_dir / "epochs" / f"epoch-{epoch + 1:02d}.pt", record)
         if improved:
             write_checkpoint(run_dir / "best.pt", record)
         if qualified:
@@ -561,4 +595,6 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
             print(json.dumps(record["history"][-1], allow_nan=False), flush=True)
         if stop is not None:
             break
+    if fine is not None and (run_dir / "best.pt").exists():
+        export_joint_fine(index, ground_dir, ground, aerial, run_dir, args)
     return record["history"][-1]

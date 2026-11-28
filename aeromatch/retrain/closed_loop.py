@@ -215,7 +215,7 @@ def evaluate_closed_loop(index, ground_dir, aerial_dir, coarse_checkpoint, fine_
                     scores = crop_scores(ground_embedding, aerial_embedding)[0].cpu().numpy()
                     descriptor = ground_descriptor(coarse, bev, window["heading_rad"], "north_up")
                 poses, scores = search_fine(fine, aerial, descriptor, candidates[valid], scores, prior[2], geometry.mpp,
-                                            top_k=top_k)
+                                            top_k=top_k, nms_radius_px=getattr(args, "nms_radius_px", 0))
                 if len(poses):
                     result = fine_posterior(poses, scores, geometry.mpp, temperature=calibration["temperature"],
                                             covariance_scale=calibration["covariance_scale"])

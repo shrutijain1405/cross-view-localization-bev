@@ -7,6 +7,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from aeromatch.retrain.aerial import _sha256
+from aeromatch.retrain.metrics import nms_order
 from aeromatch.retrain.training import (
     Crops, autocast, eval_offsets, load_caches, make_loader, read_checkpoint,
     write_checkpoint, write_json,
@@ -63,7 +64,8 @@ def _aerial_descriptors(aerial, xy, angles, device):
     return torch.from_numpy(features).to(device), torch.from_numpy(valid).to(device)
 
 
-def _fine_loss(model, coarse, windows, rows, bev, aerial, orientation, mpp, negatives, rng, device):
+def _fine_loss(model, coarse, windows, rows, bev, aerial, orientation, mpp, negatives, rng, device,
+               train_ground=False):
     selected = [windows[int(row)] for row in rows]
     truth = np.asarray([window["ground_truth_px"] for window in selected], dtype=np.float64)
     heading = np.asarray([window["heading_rad"] for window in selected], dtype=np.float32)
@@ -71,7 +73,8 @@ def _fine_loss(model, coarse, windows, rows, bev, aerial, orientation, mpp, nega
     aerial_features, valid = _aerial_descriptors(aerial, xy, angle, device)
     if not valid[:, 0].all():
         raise ValueError("Fine training positive is outside the aerial map")
-    with torch.no_grad(), autocast(device):
+    # Joint training lets the fine loss reach the shared ground encoder, as the released code does.
+    with torch.set_grad_enabled(train_ground), autocast(device):
         descriptor = ground_descriptor(coarse, bev.to(device), heading, orientation)
     with autocast(device):
         scores = model(descriptor, aerial_features)
@@ -83,15 +86,20 @@ def _fine_loss(model, coarse, windows, rows, bev, aerial, orientation, mpp, nega
 
 @torch.inference_mode()
 def search_fine(model, aerial, descriptor, coarse_centers_xy, coarse_scores, prior_heading_rad,
-                metres_per_pixel, *, top_k=5):
+                metres_per_pixel, *, top_k=5, nms_radius_px=0):
     coarse_xy = np.asarray(coarse_centers_xy, dtype=np.float64)
     coarse_scores = np.asarray(coarse_scores, dtype=np.float64)
     if coarse_xy.shape != (len(coarse_scores), 2) or top_k < 1 or metres_per_pixel <= 0:
         raise ValueError("Invalid coarse candidates or fine search parameters")
     keep = np.isfinite(coarse_scores) & np.isfinite(coarse_xy).all(axis=-1)
-    ranking = np.argsort(-coarse_scores[keep], kind="stable")[:top_k]
+    if nms_radius_px > 0:
+        ranking = nms_order(coarse_scores[keep], coarse_xy[keep], np.ones(int(keep.sum()), dtype=bool), top_k, nms_radius_px)
+    else:
+        ranking = np.argsort(-coarse_scores[keep], kind="stable")[:top_k]
     xy = coarse_xy[keep][ranking]
-    offsets = np.arange(-4, 5, 2, dtype=np.float64) / metres_per_pixel
+    # With NMS, the cells next to a kept cell are suppressed, so the search around each kept cell must reach them.
+    reach_m = max(4, 2 * math.ceil(nms_radius_px * metres_per_pixel / 2))
+    offsets = np.arange(-reach_m, reach_m + 1, 2, dtype=np.float64) / metres_per_pixel
     dx, dy = np.meshgrid(offsets, offsets)
     xy = xy[:, None] + np.stack((dx, dy), axis=-1).reshape(1, -1, 2)
     xy = np.unique(xy.reshape(-1, 2), axis=0)
@@ -146,7 +154,7 @@ def fine_posterior(poses, scores, metres_per_pixel, *, temperature, covariance_s
 
 @torch.inference_mode()
 def _search_split(model, coarse, index, windows, ground_dir, aerial, orientation, device, batch_size,
-                  workers, seed, top_k):
+                  workers, seed, top_k, nms_radius_px=0):
     loader = make_loader(windows, ground_dir, batch_size, workers, device)
     geometry = Crops(index, aerial, windows, orientation)
     heading_from_cache = geometry.headings.copy()
@@ -170,7 +178,7 @@ def _search_split(model, coarse, index, windows, ground_dir, aerial, orientation
         scores = scores.cpu().numpy()
         for i, row in enumerate(rows):
             result.append(search_fine(model, aerial, descriptor[i], candidates[i], scores[i],
-                                      priors[row], geometry.mpp, top_k=top_k))
+                                      priors[row], geometry.mpp, top_k=top_k, nms_radius_px=nms_radius_px))
     return result
 
 
@@ -282,6 +290,40 @@ def read_fine_checkpoint(path, coarse_checkpoint, ground_metadata, aerial, devic
     model.load_state_dict(record["weights"])
     model.eval()
     return model, record
+
+
+def export_joint_fine(index, ground_dir, ground, aerial, run_dir, args, top_k=5):
+    """Calibrate the fine head stored in best.pt and write fine.pt in the format eval-fine reads."""
+    run_dir = Path(run_dir)
+    coarse_path = run_dir / "best.pt"
+    device = torch.device(args.device)
+    coarse, record = read_checkpoint(coarse_path, ground, aerial, device)
+    coarse.eval()
+    model = FineMatcher(**record["fine_architecture"]).to(device)
+    model.load_state_dict(record["fine_weights"])
+    model.eval()
+    config = record["config"]
+    smoke = config["smoke"]
+    limited = smoke or config["max_train_steps"] is not None
+    windows = index["splits"]["val"]
+    if smoke:
+        windows = windows[:max(args.eval_batch_size, 2)]
+    mpp = abs(float(index["map"]["resolution_xy"][0]))
+    candidates = _search_split(model, coarse, index, windows, ground_dir, aerial, ground.get("orientation", "north_up"),
+                               device, args.eval_batch_size, args.workers, config["seed"], top_k)
+    calibration = _calibrate(windows, candidates, mpp)
+    result = _fine_report(windows, candidates, mpp, calibration, run_dir / "fine-validation-posteriors.npz")
+    result.update(split="val", smoke=smoke, limited=limited, best_epoch=record["best_epoch"])
+    if limited:
+        result["passes_error_thresholds"] = False
+    write_checkpoint(run_dir / "fine.pt", {
+        "architecture": record["fine_architecture"], "ground_cache": ground, "aerial_cache": aerial.metadata,
+        "coarse_sha256": _sha256(coarse_path), "best_epoch": record["best_epoch"],
+        "config": {"top_k": top_k, "smoke": smoke, "limited": limited, "joint": True},
+        "weights": record["fine_weights"], "calibration": calibration,
+    })
+    write_json(run_dir / "fine-validation.json", result)
+    return result
 
 
 def train_fine(index, ground_dir, aerial_dir, coarse_checkpoint, run_dir, args):
@@ -421,10 +463,14 @@ def evaluate_fine(index, ground_dir, aerial_dir, coarse_checkpoint, fine_checkpo
     requested_top_k = getattr(args, "top_k", None)
     if requested_top_k is not None and requested_top_k != top_k:
         raise ValueError("Fine evaluation top-k differs from the calibrated search")
+    nms_radius_px = getattr(args, "nms_radius_px", 0)
     candidates = _search_split(model, coarse, index, windows, ground_dir, aerial, ground.get("orientation", "north_up"),
-                               device, args.batch_size, args.workers, args.seed, top_k)
+                               device, args.batch_size, args.workers, args.seed, top_k, nms_radius_px)
     mpp = abs(float(index["map"]["resolution_xy"][0]))
     report = _fine_report(windows, candidates, mpp, record["calibration"], getattr(args, "predictions_out", None))
+    if nms_radius_px > 0:
+        # The stored covariance calibration was fitted without NMS, so the coverage number is only indicative here.
+        report.update(nms_radius_px=nms_radius_px, calibration_fitted_without_nms=True)
     limited = smoke or record["config"]["limited"]
     report.update(split=split, smoke=smoke, limited=limited, best_epoch=record["best_epoch"])
     if limited:

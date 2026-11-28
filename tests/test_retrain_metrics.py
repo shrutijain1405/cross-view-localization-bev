@@ -39,3 +39,42 @@ def test_participation_ratio_distinguishes_constant_rank_one_and_independent_dim
     assert participation_ratio(np.ones((10, 3))) == 0
     assert participation_ratio(np.arange(10)[:, None] * np.ones((1, 3))) == pytest.approx(1)
     assert participation_ratio(np.vstack((np.eye(3), -np.eye(3)))) == pytest.approx(3)
+
+
+def test_nms_keeps_distinct_places_and_is_off_by_default():
+    from aeromatch.retrain.metrics import nms_order
+
+    candidates = np.array([[[0, 0], [16, 0], [32, 0], [64, 0]]], dtype=float)
+    scores = np.array([[0.9, 0.8, 0.7, 0.1]])
+    valid = np.ones((1, 4), dtype=bool)
+    hits = np.array([[False, False, False, True]])
+    assert nms_order(scores[0], candidates[0], valid[0], 2, 0) == [0, 1]
+    assert nms_order(scores[0], candidates[0], valid[0], 3, 32) == [0, 3]  # 16 and 32 px neighbours are suppressed
+    assert not ranked_hits(hits, scores, valid)["3"][0]
+    assert ranked_hits(hits, scores, valid, candidates, 32)["3"][0]
+    assert not ranked_hits(hits, scores, valid, candidates, 32)["1"][0]
+
+
+def test_fine_search_reaches_the_cells_that_nms_suppresses():
+    import torch
+    from aeromatch.retrain.fine import FineMatcher, search_fine
+
+    class Aerial:
+        channels = 4
+
+        def valid(self, xy, cell, heading_rad):
+            return np.ones(xy.shape[:-1], dtype=bool)
+
+        def sample(self, xy, cell, heading_rad, spatial_bins):
+            return np.zeros((len(xy), self.channels * spatial_bins ** 2), dtype=np.float32)
+
+    model = FineMatcher(ground_dim=8, aerial_dim=16)
+    cells = np.array([[100.0, 100.0], [116.0, 100.0]])
+    reach = {}
+    for radius in (0, 16, 32):
+        poses, _ = search_fine(model, Aerial(), torch.zeros(8), cells, np.array([0.9, 0.8]), 0.0, 0.3,
+                               top_k=2, nms_radius_px=radius)
+        reach[radius] = (poses[:, 0].max() - poses[:, 0].min()) * 0.3
+    assert np.isclose(reach[0], 4.8 + 8)       # two cells, each searched over +-4 m
+    assert np.isclose(reach[16], 12)           # one cell kept, searched over +-6 m (covers the 4.8 m neighbour)
+    assert np.isclose(reach[32], 20)           # +-10 m
