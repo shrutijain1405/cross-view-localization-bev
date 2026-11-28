@@ -36,3 +36,24 @@ Use the 50-step pilot to measure runtime before the full run. The trainer scores
 "$PY" -m aeromatch.retrain --settings "$SETTINGS" cache-ground --index "$INDEX" --ground-dir "$GROUND" --splits test --device cuda
 "$PY" -m aeromatch.retrain --settings "$SETTINGS" eval-coarse --index "$INDEX" --ground-dir "$GROUND" --aerial-dir "$AERIAL" --checkpoint "$OUT/coarse/best.pt" --released-checkpoint "$RELEASED" --split test --out "$OUT/coarse/test.json" --device cuda
 ```
+
+## Joint coarse and fine fine-tuning
+
+The joint experiment starts from coarse epoch 1. It optimizes the v2 coarse retrieval loss and the fine pose loss with equal weights. Both losses update the shared BEV encoder. The coarse and fine heads use learning rates of `1e-4` and `3e-4`, respectively. The image feature extractors remain fixed, so the original non-PCA caches serve both stages.
+
+The joint tools verify the source files from `56b3419`, the original v2 window index, the cached features, and the checkpoint identities. Use the verified caches for all 6,330 windows and set `COARSE_EPOCHS` to the directory containing the original `epoch-01.pt`, `epoch-02.pt`, and `epoch-06.pt`. Run the following from the repository root with `PY`, `OUT`, `INDEX`, `GROUND`, and `AERIAL` defined as above.
+
+```bash
+JOINT_TOOLS=aeromatch/retrain/joint_tools
+JOINT_INPUTS=(--repo . --index "$INDEX" --ground-dir "$GROUND" --aerial-dir "$AERIAL" --device cuda --workers 2)
+INITIAL_COARSE="$COARSE_EPOCHS/epoch-01.pt"
+
+"$PY" "$JOINT_TOOLS/shortlist.py" "${JOINT_INPUTS[@]}" --checkpoint-dir "$COARSE_EPOCHS" --out "$OUT/shortlist.json"
+"$PY" "$JOINT_TOOLS/train-joint-pooled.py" "${JOINT_INPUTS[@]}" --coarse-checkpoint "$INITIAL_COARSE" --train-batch-size 32 --epochs 1 --smoke --out "$OUT/joint-smoke"
+"$PY" "$JOINT_TOOLS/train-joint-pooled.py" "${JOINT_INPUTS[@]}" --coarse-checkpoint "$INITIAL_COARSE" --train-batch-size 32 --epochs 10 --out "$OUT/joint"
+"$PY" "$JOINT_TOOLS/summarize-joint.py" --index "$INDEX" --shortlist "$OUT/shortlist.json" --initial-coarse "$INITIAL_COARSE" --run-dir "$OUT/joint" --out "$OUT/joint/RESULTS.md"
+```
+
+The run saves paired weights for every epoch under `epochs/`, optimizer state in `last.pt`, and the selected pair as `best-coarse.pt` and `best-fine.pt`. Use `--resume` with the same full run settings and output directory to resume from `last.pt`. The 3,259 original validation and test windows form the pooled validation set used for checkpoint selection, calibration, and the final comparison. The reported localization metrics describe this validation pool.
+
+For a run created with a different copy of the training script, pass that exact file to `summarize-joint.py --runner` to verify its recorded checksum.
