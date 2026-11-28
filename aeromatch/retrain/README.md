@@ -24,6 +24,8 @@ RELEASED='models/bevloc-b=8-g=resnet101-a=dino-b-5.ckpt'
 "$PY" -m aeromatch.retrain --settings "$SETTINGS" cache-aerial --index "$INDEX" --aerial-dir "$AERIAL" --pca "$OUT/aerial_pca.png" --device cuda
 ```
 
+The [verified subset manifest](../config/bevloc_td2_v2_manifest.json) records the selected run IDs, frame and window counts, and route overlap.
+
 ## Training and evaluation protocol
 
 Use the 50-step pilot to measure runtime before the full run. The trainer scores validation every epoch and selects the checkpoint using validation same-cell Recall@10. It stops after eight validation evaluations without improvement or if effective rank drops below 3. The pass criteria are validation same-cell Recall@10 above the black-image control at `p < 0.01`, above the released aerial-only prior, and effective rank above 10. Record both same-cell and legacy code-rule recall with random baselines.

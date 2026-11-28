@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "subset_id": "bevloc-td2-v2",
+  "splits": {
+    "train": [
+      "2023-10-26-14-42-35_turnpike_afternoon_fall",
+      "2023-11-02-16-00-43_down_meadows",
+      "2023-11-14-14-24-21_gupta",
+      "meadows_2023-09-14-11-45-21",
+      "turnpike_2023-09-12-12-39-19",
+      "turnpike_2023-09-12-12-53-32",
+      "turnpike_2023-09-13-18-09-45",
+      "turnpike_flat_2023-09-12-13-11-44",
+      "turnpike_flat_2023-09-12-14-21-03",
+      "turnpike_skydio_2023-09-13-18-00-11"
+    ],
+    "val": [
+      "meadows_2023-09-14-12-08-57",
+      "slag_heap_skydio_2023-09-14-12-32-13"
+    ],
+    "test": [
+      "2023-11-14-15-02-21_figure_8",
+      "2023-11-14-15-22-01_figure_8",
+      "figure_8_2023-09-13-17-24-26",
+      "figure_8_morning_2023-09-12-10-37-17",
+      "figure_8_morning_slow_2023-09-12-11-06-32"
+    ]
+  },
+  "frame_counts": {
+    "2023-10-26-14-42-35_turnpike_afternoon_fall": 5041,
+    "2023-11-02-16-00-43_down_meadows": 2155,
+    "2023-11-14-14-24-21_gupta": 679,
+    "meadows_2023-09-14-11-45-21": 187,
+    "turnpike_2023-09-12-12-39-19": 1764,
+    "turnpike_2023-09-12-12-53-32": 8713,
+    "turnpike_2023-09-13-18-09-45": 2353,
+    "turnpike_flat_2023-09-12-13-11-44": 2876,
+    "turnpike_flat_2023-09-12-14-21-03": 2390,
+    "turnpike_skydio_2023-09-13-18-00-11": 3675,
+    "meadows_2023-09-14-12-08-57": 3367,
+    "slag_heap_skydio_2023-09-14-12-32-13": 1805,
+    "2023-11-14-15-02-21_figure_8": 5075,
+    "2023-11-14-15-22-01_figure_8": 2270,
+    "figure_8_2023-09-13-17-24-26": 7471,
+    "figure_8_morning_2023-09-12-10-37-17": 6231,
+    "figure_8_morning_slow_2023-09-12-11-06-32": 1807
+  },
+  "window_size": 8,
+  "stride": 8,
+  "window_counts": {
+    "2023-10-26-14-42-35_turnpike_afternoon_fall": 566,
+    "2023-11-02-16-00-43_down_meadows": 221,
+    "2023-11-14-14-24-21_gupta": 46,
+    "meadows_2023-09-14-11-45-21": 22,
+    "turnpike_2023-09-12-12-39-19": 76,
+    "turnpike_2023-09-12-12-53-32": 1031,
+    "turnpike_2023-09-13-18-09-45": 285,
+    "turnpike_flat_2023-09-12-13-11-44": 333,
+    "turnpike_flat_2023-09-12-14-21-03": 298,
+    "turnpike_skydio_2023-09-13-18-00-11": 193,
+    "meadows_2023-09-14-12-08-57": 371,
+    "slag_heap_skydio_2023-09-14-12-32-13": 120,
+    "2023-11-14-15-02-21_figure_8": 615,
+    "2023-11-14-15-22-01_figure_8": 264,
+    "figure_8_2023-09-13-17-24-26": 911,
+    "figure_8_morning_2023-09-12-10-37-17": 754,
+    "figure_8_morning_slow_2023-09-12-11-06-32": 224
+  },
+  "split_window_counts": {
+    "train": 3071,
+    "val": 491,
+    "test": 2768
+  },
+  "route_overlap": {
+    "val": {
+      "minimum_window_center_distance_m": 0.15575768134135246,
+      "median_nearest_window_center_distance_m": 228.2535978918528,
+      "query_windows": 491,
+      "query_windows_with_possible_training_crop_overlap": 323,
+      "maximum_crop_radius_m": 97.0,
+      "query_windows_with_training_center_within_100_m": 145,
+      "minimum_window_center_chebyshev_distance_m": 0.13125914824195206,
+      "crop_overlap_center_threshold_m": 194.0
+    },
+    "test": {
+      "minimum_window_center_distance_m": 243.9708099159351,
+      "median_nearest_window_center_distance_m": 406.1111404838765,
+      "query_windows": 2768,
+      "query_windows_with_possible_training_crop_overlap": 0,
+      "maximum_crop_radius_m": 97.0,
+      "query_windows_with_training_center_within_100_m": 0,
+      "minimum_window_center_chebyshev_distance_m": 202.71518280089367,
+      "crop_overlap_center_threshold_m": 194.0
+    }
+  }
+}
