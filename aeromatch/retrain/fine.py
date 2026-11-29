@@ -1,4 +1,5 @@
 import math
+from operator import index
 from pathlib import Path
 
 import numpy as np
@@ -127,7 +128,7 @@ def _residual_en(candidate_poses, reference, metres_per_pixel):
     return residual
 
 
-def fine_posterior(poses, scores, metres_per_pixel, *, temperature, covariance_scale):
+def fine_posterior(poses, scores, metres_per_pixel, *, temperature, covariance_scale, candidate_index=None):
     poses = np.asarray(poses, dtype=np.float64)
     scores = np.asarray(scores, dtype=np.float64)
     if poses.shape != scores.shape + (3,) or scores.ndim != 1:
@@ -142,7 +143,13 @@ def fine_posterior(poses, scores, metres_per_pixel, *, temperature, covariance_s
     weights = (scores - scores.max()) / temperature
     weights = np.exp(weights)
     weights /= weights.sum()
-    best = poses[int(weights.argmax())]
+    if candidate_index is None:
+        candidate_index = int(weights.argmax())
+    else:
+        candidate_index = index(candidate_index)
+        if not 0 <= candidate_index < len(poses):
+            raise ValueError("Fine posterior candidate index is out of range")
+    best = poses[candidate_index]
     residuals = _residual_en(poses, best, metres_per_pixel)
     covariance = (residuals * weights[:, None]).T @ residuals
     covariance += np.diag([0.25 ** 2, 0.25 ** 2, np.deg2rad(2) ** 2])
