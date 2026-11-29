@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader, Dataset
 from aeromatch.retrain.aerial import (
     REGISTER_AERIAL_MODEL, REGISTER_HALO_TOKENS, REGISTER_TILE_TOKENS, AerialFeatureCache,
 )
-from aeromatch.retrain.ground import cache_path, ground_cache_metadata, load_cached_bev
+from aeromatch.retrain.ground import cache_path, ground_cache_metadata, load_cached_bev, validate_v2_ground_encoder
 from aeromatch.retrain.metrics import derangement, paired_recall, participation_ratio, random_recall, ranked_hits, retrieval_hits
 from aeromatch.retrain.model import CoarseMatcher, bev_augmentation, coarse_loss, crop_scores, same_cell_indices
 from aeromatch.retrain.windows import validate_v2_index, window_index_id
@@ -89,8 +89,7 @@ def load_caches(index, ground_dir, aerial_dir):
             raise ValueError(f"Aerial cache and window index disagree on {key}")
     if index.get("protocol") == "v2":
         validate_v2_index(index)
-        if (ground["backbone"], ground["channels"]) != ("resnet101-layer3", 1024):
-            raise ValueError("The v2 ground cache requires all 1024 ResNet-101 layer 3 channels")
+        validate_v2_ground_encoder(ground["backbone"], ground["channels"])
         required = {
             "model_id": REGISTER_AERIAL_MODEL,
             "tile_tokens": REGISTER_TILE_TOKENS,
@@ -383,6 +382,13 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
         raise ValueError("Evaluation interval must be a positive integer")
     if v2 and eval_every != 1:
         raise ValueError("The v2 protocol evaluates validation every epoch")
+    schedule_epochs = getattr(args, "lr_schedule_epochs", None)
+    if schedule_epochs is not None and (type(schedule_epochs) is not int or schedule_epochs < args.epochs):
+        raise ValueError("The learning-rate schedule must span at least the requested training epochs")
+    fixed_epochs = getattr(args, "fixed_epochs", False)
+    joint_epoch_metrics = getattr(args, "joint_epoch_metrics", False)
+    if joint_epoch_metrics and (control or eval_every != 1):
+        raise ValueError("Joint epoch metrics require joint training evaluated every epoch")
     if args.max_train_steps is not None and args.max_train_steps < 1:
         raise ValueError("Maximum training steps must be positive")
     if v2 and released is None and not (control or args.smoke or args.max_train_steps is not None):
@@ -420,6 +426,14 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
         config["protocol"] = "v2"
     if not control:
         config["joint_fine_negatives"] = 24
+    if schedule_epochs is not None:
+        config["lr_schedule_epochs"] = schedule_epochs
+    if fixed_epochs:
+        config["fixed_epochs"] = True
+    if joint_epoch_metrics:
+        from aeromatch.retrain.training_epoch import joint_fine_matches, joint_validation_losses
+
+        config["joint_epoch_metrics"] = True
     if min(config["learning_rate"], config["temperature"]) <= 0:
         raise ValueError("Learning rate and temperature must be positive")
     run_dir = Path(run_dir)
@@ -478,6 +492,7 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
                              shuffle=not control, drop_last=True, seed=args.seed + epoch)
         totals = {}
         seen = 0
+        fine_accuracy_total = 0.0
         model.train()
         if fine is not None:
             fine.train()
@@ -488,8 +503,11 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
             rotation, shift = bev_augmentation(n, device=device, metres_per_pixel=geometry.mpp,
                                                rotation_degrees=config["rotation_degrees"],
                                                translation_metres=config["translation_metres"])
+            step_lr = learning_rate(config["learning_rate"], epoch * steps + step, steps, schedule_epochs or args.epochs)
+            if step == 0:
+                first_lr = step_lr
             for group in optimizer.param_groups:
-                group["lr"] = learning_rate(config["learning_rate"], epoch * steps + step, steps, args.epochs)
+                group["lr"] = step_lr
             optimizer.zero_grad(set_to_none=True)
             with autocast(device):
                 ground_emb, aerial_emb = model(bev.to(device), features, rotation, shift, normalize=False)
@@ -500,10 +518,12 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
                 normalize_variance=v2,
             )
             if fine is not None:
-                losses["fine"], _ = fine_loss(fine, model, train_windows, rows, bev, aerial, orientation, geometry.mpp,
-                                              config["joint_fine_negatives"], fine_rng, device, train_ground=True)
+                losses["fine"], fine_accuracy = fine_loss(fine, model, train_windows, rows, bev, aerial, orientation, geometry.mpp,
+                                                          config["joint_fine_negatives"], fine_rng, device, train_ground=True)
                 losses["coarse"] = losses["loss"]
                 losses["loss"] = losses["coarse"] + losses["fine"]
+                if joint_epoch_metrics:
+                    fine_accuracy_total += float(fine_accuracy.detach()) * n
             if not torch.isfinite(losses["loss"]):
                 raise FloatingPointError(f"Non-finite training loss at epoch {epoch + 1}, batch {step + 1}")
             scaler.scale(losses["loss"]).backward()
@@ -544,6 +564,19 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
             metrics = evaluate(model, index, validation, ground_dir, aerial, orientation, device,
                                args.eval_batch_size, args.workers, validation_seed, released_scores=validation_comparison,
                                heading_error_degrees=config["rotation_degrees"], temperature=config["temperature"])
+            if joint_epoch_metrics:
+                emit_progress("joint_scoring_started", epoch + 1, last_path,
+                              train_windows=len(training_evaluation), validation_windows=len(validation))
+                metrics["losses"], metrics["fine_contrastive_accuracy"] = joint_validation_losses(
+                    model, fine, index, validation, ground_dir, aerial, orientation, device,
+                    batch_size, args.workers, config,
+                )
+                metrics["loss_batch_size"] = batch_size
+                train_metrics["fine_contrastive_accuracy"] = fine_accuracy_total / seen
+                train_metrics["fine_match"], metrics["fine_match"] = joint_fine_matches(
+                    model, fine, index, training_evaluation, validation, ground_dir, aerial, orientation, device,
+                    args.eval_batch_size, args.workers, train_evaluation_seed, validation_seed,
+                )
             rank_held = rank_held is not False and metrics["criteria"]["ground_and_aerial_rank_above_10"]
             metrics["passes_all_criteria"] &= (
                 (v2 or rank_held) and not (control or args.smoke or args.max_train_steps is not None)
@@ -563,19 +596,22 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
             scored_without_improvement = 0 if improved else scored_without_improvement + 1
             if improved:
                 record.update(best_score=real, best_epoch=epoch + 1)
-            if not control and not args.smoke:
+            if not control and not args.smoke and not fixed_epochs:
                 if min(metrics["effective_rank"].values()) < 3:
                     stop = "effective_rank_below_3"
                 elif not v2 and record["equal_black_epochs"] >= 3:
                     stop = "real_and_black_recall_equal_for_three_epochs"
                 elif scored_without_improvement >= args.patience:
                     stop = "validation_patience"
-        record["history"].append({
+        epoch_metrics = {
             "epoch": epoch + 1, "train_windows": seen, "optimizer_steps": steps, "optimization_seconds": optimization_seconds,
             "losses": {key: value / seen for key, value in totals.items()}, "training": train_metrics, "validation": metrics,
             "rank_above_10_every_epoch": rank_held is True,
             "rank_above_10_every_scored_epoch": rank_held,
-        })
+        }
+        if joint_epoch_metrics or schedule_epochs is not None:
+            epoch_metrics.update(learning_rate_first=first_lr, learning_rate_last=step_lr)
+        record["history"].append(epoch_metrics)
         record.update(weights=model.state_dict(), optimizer=optimizer.state_dict(), scaler=scaler.state_dict(),
                       architecture=architecture, config=config, ground_cache=ground, aerial_cache=aerial.metadata,
                       stop_reason=stop)

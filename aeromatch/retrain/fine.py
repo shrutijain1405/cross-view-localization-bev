@@ -258,7 +258,7 @@ def _fine_report(windows, candidates, mpp, calibration, predictions_out=None):
     runs = np.asarray([window["run"] for window in windows])
     report["per_run"] = {
         run: _summarize_metrics(errors[runs == run], heading_errors[runs == run], mahalanobis[runs == run], cell_metres)
-        for run in dict.fromkeys(runs)
+        for run in dict.fromkeys(runs.tolist())
     }
     report["calibration"] = calibration
     if predictions_out is not None:

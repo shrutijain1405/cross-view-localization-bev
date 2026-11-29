@@ -80,15 +80,14 @@ def index_windows(args):
 
 
 def ground_cache(args):
-    from aeromatch.retrain.ground import build_ground_cache
+    from aeromatch.retrain.ground import build_ground_cache, validate_v2_ground_encoder
     from aeromatch.retrain.windows import validate_v2_index
 
     settings = settings_for(args)
     index = read_json(args.index)
     if settings["retrain"].get("protocol") == "v2" or index.get("protocol") == "v2":
         validate_v2_index(index)
-        if args.backbone != "resnet101-layer3":
-            raise ValueError("The v2 ground cache requires all 1024 ResNet-101 layer 3 channels")
+        validate_v2_ground_encoder(args.backbone)
     settings["retrain"]["height_pooling"] = args.height_pooling
     result = build_ground_cache(
         index, settings, args.ground_dir, device=args.device, split_names=args.splits,
@@ -263,7 +262,10 @@ def main():
     ground.add_argument("--ground-dir", type=Path, required=True)
     ground.add_argument("--device", default="cpu")
     ground.add_argument("--splits", nargs="+", choices=("train", "val", "test"), default=("train", "val", "test"))
-    ground.add_argument("--backbone", choices=("resnet101-layer3", "resnet101-layer2", "resnet101-layer2-layer3", "dinov2-base"), default="resnet101-layer3")
+    ground.add_argument("--backbone", choices=(
+        "resnet101-layer3", "resnet101-layer2", "resnet101-layer2-layer3",
+        "resnet101-layer2-layer3-upsample", "dinov2-base",
+    ), default="resnet101-layer3")
     ground.add_argument("--pooling", choices=("mean", "log1p_sum"), default="mean")
     ground.add_argument("--height-pooling", choices=("max", "mean"), default="max")
     ground.add_argument("--orientation", choices=("north_up", "ego"), default="north_up")
@@ -313,6 +315,12 @@ def main():
         command.add_argument("--seed", type=int, default=0)
         command.add_argument("--batch-size", type=int, default=32)
         command.add_argument("--epochs", type=int, default=50)
+        command.add_argument("--lr-schedule-epochs", type=int,
+                             help="Epoch horizon for the warmup and cosine schedule")
+        command.add_argument("--fixed-epochs", action="store_true",
+                             help="Record validation stopping criteria and train for the specified epoch count")
+        command.add_argument("--joint-epoch-metrics", action="store_true",
+                             help="Record validation objective losses and train/validation fine metrics each epoch")
         command.add_argument("--eval-every", type=int, default=1, help="Score train and validation every N epochs")
         command.add_argument("--learning-rate", type=float, default=3e-4)
         command.add_argument("--patience", type=int, default=8)

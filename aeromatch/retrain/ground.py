@@ -14,6 +14,9 @@ from torch.nn import functional as F
 from aeromatch.retrain.windows import disparity_catalog, frame_catalog, load_local_poses, trajectory_paths, window_index_id
 
 
+_LAYER2_LAYER3_UPSAMPLE = "resnet101-layer2-layer3-upsample"
+
+
 def _atomic_write(path, write):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -119,6 +122,9 @@ class FrozenGroundEncoder(nn.Module):
         if self.name == "resnet101-layer2-layer3":
             aligned = F.interpolate(layer2, size=layer3.shape[-2:], mode="area")
             return torch.cat((aligned, layer3), dim=1)
+        if self.name == _LAYER2_LAYER3_UPSAMPLE:
+            aligned = F.interpolate(layer3, size=layer2.shape[-2:], mode="bilinear", align_corners=False)
+            return torch.cat((layer2, aligned), dim=1)
         return layer3
 
 
@@ -126,8 +132,17 @@ _GROUND_ENCODERS = {
     "resnet101-layer2": (512, (384, 512), "ResNet101_Weights.IMAGENET1K_V1"),
     "resnet101-layer3": (1024, (384, 512), "ResNet101_Weights.IMAGENET1K_V1"),
     "resnet101-layer2-layer3": (1536, (384, 512), "ResNet101_Weights.IMAGENET1K_V1"),
+    _LAYER2_LAYER3_UPSAMPLE: (1536, (384, 512), "ResNet101_Weights.IMAGENET1K_V1"),
     "dinov2-base": (768, (378, 504), "facebook/dinov2-base:stage12"),
 }
+
+
+def validate_v2_ground_encoder(backbone, channels=None):
+    if backbone not in ("resnet101-layer3", _LAYER2_LAYER3_UPSAMPLE) or (
+        channels is not None and channels != _GROUND_ENCODERS[backbone][0]
+    ):
+        raise ValueError("The v2 ground cache requires resnet101-layer3 (1024 channels) or "
+                         "resnet101-layer2-layer3-upsample (1536 channels)")
 
 
 def load_frame(color_path, disparity_path, sensor, image_shape):
@@ -297,6 +312,13 @@ def build_ground_cache(index, settings, cache_dir, *, device, split_names=("trai
         "black": black,
         "sensor": sensor,
     }
+    if backbone == _LAYER2_LAYER3_UPSAMPLE:
+        metadata["feature_fusion"] = {
+            "layers": ["layer2", "layer3"],
+            "target_grid": "layer2",
+            "layer3_resampling": "bilinear",
+            "align_corners": False,
+        }
     directory = Path(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
     metadata_path = directory / "metadata.json"
