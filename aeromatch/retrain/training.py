@@ -383,6 +383,10 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
         raise ValueError("Evaluation interval must be a positive integer")
     if v2 and eval_every != 1:
         raise ValueError("The v2 protocol evaluates validation every epoch")
+    schedule_epochs = getattr(args, "lr_schedule_epochs", None)
+    if schedule_epochs is not None and (type(schedule_epochs) is not int or schedule_epochs < args.epochs):
+        raise ValueError("The learning-rate schedule must span at least the requested training epochs")
+    fixed_epochs = getattr(args, "fixed_epochs", False)
     if args.max_train_steps is not None and args.max_train_steps < 1:
         raise ValueError("Maximum training steps must be positive")
     if v2 and released is None and not (control or args.smoke or args.max_train_steps is not None):
@@ -420,6 +424,10 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
         config["protocol"] = "v2"
     if not control:
         config["joint_fine_negatives"] = 24
+    if schedule_epochs is not None:
+        config["lr_schedule_epochs"] = schedule_epochs
+    if fixed_epochs:
+        config["fixed_epochs"] = True
     if min(config["learning_rate"], config["temperature"]) <= 0:
         raise ValueError("Learning rate and temperature must be positive")
     run_dir = Path(run_dir)
@@ -488,8 +496,11 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
             rotation, shift = bev_augmentation(n, device=device, metres_per_pixel=geometry.mpp,
                                                rotation_degrees=config["rotation_degrees"],
                                                translation_metres=config["translation_metres"])
+            step_lr = learning_rate(config["learning_rate"], epoch * steps + step, steps, schedule_epochs or args.epochs)
+            if step == 0:
+                first_lr = step_lr
             for group in optimizer.param_groups:
-                group["lr"] = learning_rate(config["learning_rate"], epoch * steps + step, steps, args.epochs)
+                group["lr"] = step_lr
             optimizer.zero_grad(set_to_none=True)
             with autocast(device):
                 ground_emb, aerial_emb = model(bev.to(device), features, rotation, shift, normalize=False)
@@ -563,19 +574,22 @@ def train(index, ground_dir, aerial_dir, run_dir, args, released=None):
             scored_without_improvement = 0 if improved else scored_without_improvement + 1
             if improved:
                 record.update(best_score=real, best_epoch=epoch + 1)
-            if not control and not args.smoke:
+            if not control and not args.smoke and not fixed_epochs:
                 if min(metrics["effective_rank"].values()) < 3:
                     stop = "effective_rank_below_3"
                 elif not v2 and record["equal_black_epochs"] >= 3:
                     stop = "real_and_black_recall_equal_for_three_epochs"
                 elif scored_without_improvement >= args.patience:
                     stop = "validation_patience"
-        record["history"].append({
+        epoch_metrics = {
             "epoch": epoch + 1, "train_windows": seen, "optimizer_steps": steps, "optimization_seconds": optimization_seconds,
             "losses": {key: value / seen for key, value in totals.items()}, "training": train_metrics, "validation": metrics,
             "rank_above_10_every_epoch": rank_held is True,
             "rank_above_10_every_scored_epoch": rank_held,
-        })
+        }
+        if schedule_epochs is not None:
+            epoch_metrics.update(learning_rate_first=first_lr, learning_rate_last=step_lr)
+        record["history"].append(epoch_metrics)
         record.update(weights=model.state_dict(), optimizer=optimizer.state_dict(), scaler=scaler.state_dict(),
                       architecture=architecture, config=config, ground_cache=ground, aerial_cache=aerial.metadata,
                       stop_reason=stop)

@@ -94,6 +94,7 @@ def ground_cache(args):
         index, settings, args.ground_dir, device=args.device, split_names=args.splits,
         backbone=args.backbone, pooling=args.pooling, orientation=args.orientation,
         batch_frames=args.batch_frames, max_windows_per_split=args.max_windows,
+        voxel_assignment=args.voxel_assignment,
     )
     print(json.dumps(result, indent=2))
 
@@ -265,6 +266,7 @@ def main():
     ground.add_argument("--splits", nargs="+", choices=("train", "val", "test"), default=("train", "val", "test"))
     ground.add_argument("--backbone", choices=("resnet101-layer3", "resnet101-layer2", "resnet101-layer2-layer3", "dinov2-base"), default="resnet101-layer3")
     ground.add_argument("--pooling", choices=("mean", "log1p_sum"), default="mean")
+    ground.add_argument("--voxel-assignment", choices=("hard", "trilinear"), default="hard")
     ground.add_argument("--height-pooling", choices=("max", "mean"), default="max")
     ground.add_argument("--orientation", choices=("north_up", "ego"), default="north_up")
     ground.add_argument("--batch-frames", type=int, default=8)
@@ -313,6 +315,8 @@ def main():
         command.add_argument("--seed", type=int, default=0)
         command.add_argument("--batch-size", type=int, default=32)
         command.add_argument("--epochs", type=int, default=50)
+        command.add_argument("--lr-schedule-epochs", type=int)
+        command.add_argument("--fixed-epochs", action="store_true")
         command.add_argument("--eval-every", type=int, default=1, help="Score train and validation every N epochs")
         command.add_argument("--learning-rate", type=float, default=3e-4)
         command.add_argument("--patience", type=int, default=8)

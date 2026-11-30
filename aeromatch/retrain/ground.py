@@ -2,6 +2,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
+from math import prod
 from pathlib import Path
 import tempfile
 from threading import local
@@ -154,7 +155,7 @@ def load_frame(color_path, disparity_path, sensor, image_shape):
     return torch.from_numpy(image).permute(2, 0, 1), torch.from_numpy(depth), intrinsics
 
 
-def project_voxels(depth, image_to_ego, heading, grid_size, voxel_size):
+def _project_samples(depth, image_to_ego, heading, grid_size, voxel_size):
     height, width = depth.shape
     cols, rows, levels = grid_size
     east_resolution, north_resolution, vertical_resolution = voxel_size
@@ -165,34 +166,55 @@ def project_voxels(depth, image_to_ego, heading, grid_size, voxel_size):
     cos_heading, sin_heading = np.cos(heading), np.sin(heading)
     north = cos_heading * x_ego - sin_heading * y_ego
     east = sin_heading * x_ego + cos_heading * y_ego
-    col = (cols / 2 + east / east_resolution).floor().long()
-    row = (rows / 2 - north / north_resolution).floor().long()
-    level = (levels / 2 + z_ego / vertical_resolution).floor().long()
-    valid = (col >= 0) & (col < cols) & (row >= 0) & (row < rows) & (level >= 0) & (level < levels)
-    voxel_ids = ((row[valid] * cols + col[valid]) * levels + level[valid])
+    coordinates = torch.stack((cols / 2 + east / east_resolution, rows / 2 - north / north_resolution,
+                               levels / 2 + z_ego / vertical_resolution), dim=-1)
+    limits = coordinates.new_tensor(grid_size)
+    valid = ((coordinates >= 0) & (coordinates < limits)).all(dim=-1)
     grid = torch.stack(((2 * x[valid] + 1) / width - 1, (2 * y[valid] + 1) / height - 1), dim=-1)
-    return grid, voxel_ids
+    return grid, coordinates[valid]
+
+
+def _voxel_ids(coordinates, grid_size):
+    col, row, level = coordinates.unbind(dim=-1)
+    cols, _, levels = grid_size
+    return (row * cols + col) * levels + level
+
+
+def project_voxels(depth, image_to_ego, heading, grid_size, voxel_size):
+    grid, coordinates = _project_samples(depth, image_to_ego, heading, grid_size, voxel_size)
+    return grid, _voxel_ids(coordinates.floor().long(), grid_size)
+
+
+def _sample_features(features, sample_grid):
+    return F.grid_sample(features.float().unsqueeze(0), sample_grid.view(1, 1, -1, 2),
+                         mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0].T
 
 
 def pool_voxels(features, sample_grid, voxel_ids, grid_size, pooling, height_pooling):
-    levels = grid_size[2]
     channels = features.shape[0]
     if voxel_ids.numel() == 0:
         return features.new_empty((0, channels)), voxel_ids, voxel_ids
-    sampled = F.grid_sample(features.float().unsqueeze(0), sample_grid.view(1, 1, -1, 2),
-                            mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0].T
+    sampled = _sample_features(features, sample_grid)
     voxel_ids, order = voxel_ids.sort(stable=True)
     unique, lengths = torch.unique_consecutive(voxel_ids, return_counts=True)
     values = torch.segment_reduce(sampled[order].contiguous(), "sum", lengths=lengths)
-    if pooling == "mean":
-        values = values / lengths[:, None]
-    elif pooling == "log1p_sum":
-        values = values.sign() * values.abs().log1p()
-    else:
-        raise ValueError(f"Unknown voxel pooling: {pooling}")
-    cell_ids = unique // levels
-    cells, inverse = cell_ids.unique_consecutive(return_inverse=True)
+    values = _pool_contributions(values, lengths, pooling)
+    bev, cells, inverse = _pool_height(values, unique, grid_size[2], height_pooling)
     sample_counts = lengths.new_zeros(len(cells)).scatter_add_(0, inverse, lengths)
+    return bev, cells, sample_counts
+
+
+def _pool_contributions(values, mass, pooling):
+    if pooling == "mean":
+        return values / mass[:, None]
+    if pooling == "log1p_sum":
+        return values.sign() * values.abs().log1p()
+    raise ValueError(f"Unknown voxel pooling: {pooling}")
+
+
+def _pool_height(values, voxels, levels, height_pooling):
+    cells, inverse = (voxels // levels).unique_consecutive(return_inverse=True)
+    channels = values.shape[1]
     if height_pooling == "max":
         bev = values.new_full((len(cells), channels), -torch.inf)
         bev.scatter_reduce_(0, inverse[:, None].expand(-1, channels), values, reduce="amax")
@@ -201,7 +223,56 @@ def pool_voxels(features, sample_grid, voxel_ids, grid_size, pooling, height_poo
         bev = bev / torch.bincount(inverse)[:, None]
     else:
         raise ValueError(f"Unknown height pooling: {height_pooling}")
-    return bev, cells, sample_counts
+    return bev, cells, inverse
+
+
+def _trilinear_weights(coordinates, grid_size):
+    centers = coordinates - 0.5
+    lower = centers.floor()
+    sizes = lower.new_tensor(grid_size, dtype=torch.long)
+    lower_index = lower.long()
+    upper_fraction = torch.where((lower_index >= 0) & (lower_index + 1 < sizes), centers - lower, 0.0)
+    lower_index = lower_index.clamp_min(0)
+    offsets = lower_index.new_tensor(((0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1),
+                                      (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 1, 1)))
+    neighbors = torch.minimum(lower_index[:, None, :] + offsets, sizes - 1)
+    weights = torch.where(offsets.bool(), upper_fraction[:, None, :], 1 - upper_fraction[:, None, :]).prod(dim=-1)
+    return _voxel_ids(neighbors, grid_size), weights
+
+
+def _trilinear_plan(coordinates, grid_size):
+    neighbors, weights = _trilinear_weights(coordinates, grid_size)
+    voxel_mass = weights.new_zeros(prod(grid_size))
+    groups = []
+    for ids, coefficients in zip(neighbors.unbind(dim=-1), weights.unbind(dim=-1)):
+        points = torch.where(coefficients > 0)[0]
+        if points.numel() == 0:
+            continue
+        sorted_ids, order = ids[points].sort(stable=True)
+        voxels, lengths = torch.unique_consecutive(sorted_ids, return_counts=True)
+        points = points[order]
+        sorted_weights = coefficients[points]
+        voxel_mass.index_add_(0, voxels, torch.segment_reduce(sorted_weights, "sum", lengths=lengths))
+        groups.append((points, sorted_weights, voxels, lengths))
+    return torch.where(voxel_mass > 0)[0], voxel_mass, groups
+
+
+def _pool_trilinear(features, sample_grid, plan, grid_size, pooling, height_pooling):
+    voxels, voxel_mass, groups = plan
+    channels = features.shape[0]
+    if voxels.numel() == 0:
+        return features.new_empty((0, channels)), voxels, voxel_mass.new_empty(0)
+    sampled = _sample_features(features, sample_grid)
+    sums = sampled.new_zeros((len(voxel_mass), channels))
+    for points, weights, targets, lengths in groups:
+        contributions = sampled[points].contiguous()
+        contributions.mul_(weights[:, None])
+        sums.index_add_(0, targets, torch.segment_reduce(contributions, "sum", lengths=lengths))
+    mass = voxel_mass[voxels]
+    values = _pool_contributions(sums[voxels], mass, pooling)
+    bev, cells, inverse = _pool_height(values, voxels, grid_size[2], height_pooling)
+    cell_mass = mass.new_zeros(len(cells)).index_add_(0, inverse, mass)
+    return bev, cells, cell_mass
 
 
 def cache_path(cache_dir, window_id):
@@ -225,7 +296,8 @@ def ground_cache_metadata(cache_dir):
     return json.loads((Path(cache_dir) / "metadata.json").read_text())
 
 
-def _lift_window(frame_data, black, local_poses, heading, grid_size, voxel_size, pooling, height_pooling):
+def _lift_window(frame_data, black, local_poses, heading, grid_size, voxel_size, pooling, height_pooling,
+                 voxel_assignment="hard"):
     from roboteye.ground_robot import Frames
 
     from aeromatch.utils.local_odom import LocalOdomWrapper
@@ -233,29 +305,43 @@ def _lift_window(frame_data, black, local_poses, heading, grid_size, voxel_size,
     wrapper = LocalOdomWrapper(frame_data[0][2])
     _, frames = wrapper.process(torch.from_numpy(local_poses), cumulative=True)
     real_values, black_values, cells, counts = [], [], [], []
-    cols, rows, _ = grid_size
+    cols, rows, levels = grid_size
+    masses = []
     for frame_index, (robot, (features, depth, intrinsics)) in enumerate(zip(frames, frame_data)):
         _, extrinsic, motion = robot.get_P(Frames.IMG_FRAME, Frames.WORLD_FRAME)
         inverse_camera = np.eye(4)
         inverse_camera[:3, :3] = np.linalg.inv(intrinsics)
         image_to_ego = np.asarray(motion) @ np.asarray(extrinsic) @ inverse_camera
         transform = torch.as_tensor(image_to_ego[:3], dtype=depth.dtype, device=depth.device)
-        sample_grid, voxel_ids = project_voxels(depth, transform, heading, grid_size, voxel_size)
-        real, cell_ids, sample_counts = pool_voxels(
-            features, sample_grid, voxel_ids, grid_size, pooling, height_pooling
-        )
+        if voxel_assignment == "trilinear":
+            sample_grid, coordinates = _project_samples(depth, transform, heading, grid_size, voxel_size)
+            plan = _trilinear_plan(coordinates, grid_size)
+            real, cell_ids, cell_mass = _pool_trilinear(features, sample_grid, plan, grid_size, pooling, height_pooling)
+            hard_cells = _voxel_ids(coordinates.floor().long(), grid_size) // levels
+            sample_counts = torch.bincount(hard_cells, minlength=rows * cols)[cell_ids]
+            masses.append(cell_mass.cpu().numpy())
+            if black is not None:
+                value, _, _ = _pool_trilinear(black, sample_grid, plan, grid_size, pooling, height_pooling)
+                black_values.append(value.to(device="cpu", dtype=torch.float16).numpy())
+        else:
+            sample_grid, voxel_ids = project_voxels(depth, transform, heading, grid_size, voxel_size)
+            real, cell_ids, sample_counts = pool_voxels(
+                features, sample_grid, voxel_ids, grid_size, pooling, height_pooling
+            )
+            if black is not None:
+                value, _, _ = pool_voxels(black, sample_grid, voxel_ids, grid_size, pooling, height_pooling)
+                black_values.append(value.to(device="cpu", dtype=torch.float16).numpy())
         real_values.append(real.to(device="cpu", dtype=torch.float16).numpy())
         cells.append((cell_ids + frame_index * rows * cols).cpu().numpy())
         counts.append(sample_counts.cpu().numpy())
-        if black is not None:
-            value, _, _ = pool_voxels(black, sample_grid, voxel_ids, grid_size, pooling, height_pooling)
-            black_values.append(value.to(device="cpu", dtype=torch.float16).numpy())
     payload = {
         "shape": np.asarray([len(frames), frame_data[0][0].shape[0], rows, cols]),
         "cells": np.concatenate(cells).astype(np.int32),
         "samples": np.concatenate(counts).astype(np.int32),
         "real": np.concatenate(real_values),
     }
+    if masses:
+        payload["sample_mass"] = np.concatenate(masses).astype(np.float32)
     if black_values:
         payload["black"] = np.concatenate(black_values)
     return payload
@@ -264,11 +350,13 @@ def _lift_window(frame_data, black, local_poses, heading, grid_size, voxel_size,
 @torch.inference_mode()
 def build_ground_cache(index, settings, cache_dir, *, device, split_names=("train", "val", "test"),
                        backbone="resnet101-layer3", pooling="mean", black=True, orientation="north_up",
-                       batch_frames=8, max_windows_per_split=None):
+                       batch_frames=8, max_windows_per_split=None, voxel_assignment="hard"):
     if backbone not in _GROUND_ENCODERS:
         raise ValueError(f"Unknown ground backbone: {backbone}")
     if orientation not in {"north_up", "ego"} or pooling not in {"mean", "log1p_sum"}:
         raise ValueError("Invalid ground cache orientation or pooling")
+    if voxel_assignment not in {"hard", "trilinear"}:
+        raise ValueError(f"Unknown voxel assignment: {voxel_assignment}")
     if batch_frames < 1 or (max_windows_per_split is not None and max_windows_per_split < 1):
         raise ValueError("Frame batch size and window cap must be positive")
     grid_size = tuple(settings["grid_size"])
@@ -297,6 +385,9 @@ def build_ground_cache(index, settings, cache_dir, *, device, split_names=("trai
         "black": black,
         "sensor": sensor,
     }
+    if voxel_assignment == "trilinear":
+        metadata["voxel_assignment"] = voxel_assignment
+        metadata["sample_mass"] = "sum of trilinear weights in each BEV cell"
     directory = Path(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
     metadata_path = directory / "metadata.json"
@@ -353,6 +444,7 @@ def build_ground_cache(index, settings, cache_dir, *, device, split_names=("trai
                 voxel_size,
                 pooling,
                 height_pooling,
+                voxel_assignment,
             )
             _atomic_write(cache_path(directory, window["id"]), lambda stream: np.savez(stream, **payload))
             created += 1
