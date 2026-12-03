@@ -160,7 +160,8 @@ def qualification_criteria(recall, comparisons, ranks, window_count, *, v2):
 
 @torch.inference_mode()
 def evaluate(model, index, windows, ground_dir, aerial, orientation, device, batch_size, workers, seed,
-             released=None, released_scores=None, heading_error_degrees=15, report_criteria=True, temperature=0.07):
+             released=None, released_scores=None, heading_error_degrees=15, report_criteria=True, temperature=0.07,
+             nms_radius_px=0):
     model.eval()
     loader = make_loader(windows, ground_dir, batch_size, workers, device, black=True)
     if len(windows) < 2:
@@ -220,7 +221,8 @@ def evaluate(model, index, windows, ground_dir, aerial, orientation, device, bat
             scores["released_aerial_only"] = released.score(candidates_np, valid_np)
         for name, score in scores.items():
             for rule, matches in hits.items():
-                hit_data[name].setdefault(rule, []).append(ranked_hits(matches, score, valid_np))
+                hit_data[name].setdefault(rule, []).append(
+                    ranked_hits(matches, score, valid_np, candidates_np, nms_radius_px))
 
     merged = {
         name: {rule: {str(k): np.concatenate([batch[str(k)] for batch in batches])
@@ -269,6 +271,8 @@ def evaluate(model, index, windows, ground_dir, aerial, orientation, device, bat
         "same_cell_nll": nll_sum / nll_windows if nll_windows else None, "nll_windows": nll_windows,
         "per_run": per_run,
     }
+    if nms_radius_px > 0:
+        report["nms_radius_px"] = nms_radius_px
     if not report_criteria:
         return report
 

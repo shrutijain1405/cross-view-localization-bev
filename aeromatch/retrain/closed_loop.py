@@ -1,13 +1,17 @@
 import json
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import torch
 
 from aeromatch.eval.metrics import trajectory_metrics, wrap_angle
 from aeromatch.eval.protocol import PeriodicSchedule, relative_motion
+from aeromatch.retrain.aerial import _sha256
 from aeromatch.retrain.ground import cache_path, load_cached_bev
 from aeromatch.retrain.model import crop_scores
+from aeromatch.retrain.sequence_capture import candidate_map_poses, sequence_break_before, write_candidate_capture
+from aeromatch.retrain.sequence_online import CausalSequenceSelector
 from aeromatch.retrain.training import Crops, autocast, load_caches, read_checkpoint, write_json
 
 
@@ -159,20 +163,51 @@ def evaluate_closed_loop(index, ground_dir, aerial_dir, coarse_checkpoint, fine_
     origin = np.asarray(index["map"]["origin_xy"])
     resolution = np.asarray(index["map"]["resolution_xy"])
     windows = index["splits"][split]
+    run_filter = getattr(args, "run_id", None)
+    if run_filter is not None:
+        windows = [window for window in windows if window["run"] == run_filter]
+        if not windows:
+            raise ValueError(f"No indexed windows for {run_filter} in the {split} split")
+    capture_candidates = getattr(args, "capture_candidates", False)
+    sequence_matching = getattr(args, "sequence_matching", False)
+    imu_root = getattr(args, "imu_root", None)
+    fine_checkpoint_sha256 = _sha256(fine_checkpoint) if capture_candidates or sequence_matching else None
     calibration = fine_record["calibration"]
     top_k = fine_record["config"]["top_k"]
     if args.limit_windows is not None and args.limit_windows < 1:
         raise ValueError("Window limit must be positive")
     report = {"split": split, "gps_period_s": args.gps_period_s, "gate_chi_square_3d": 11.345,
               "smoke": fine_record["config"]["smoke"] or fine_record["config"].get("limited", False)
-              or args.limit_windows is not None, "runs": {}}
+              or args.limit_windows is not None or run_filter is not None, "runs": {}}
+    if sequence_matching:
+        sequence_options = {
+            "lookback": getattr(args, "sequence_lookback", 4),
+            "motion_weight": getattr(args, "sequence_motion_weight", 0.15),
+            "temperature": calibration["temperature"],
+        }
+        report["sequence_selection"] = {
+            **sequence_options, "lookahead": 0, "shortlist_limit": 10,
+            "position_radius_m": 2.0, "heading_radius_deg": 15.0,
+            "translation_sigma_m": 1.0, "heading_sigma_deg": 15.0,
+            "coarse_checkpoint_sha256": fine_record["coarse_sha256"],
+            "fine_checkpoint_sha256": fine_checkpoint_sha256,
+        }
     for run in dict.fromkeys(window["run"] for window in windows):
         run_windows = [window for window in windows if window["run"] == run]
         if args.limit_windows is not None:
             run_windows = run_windows[:args.limit_windows]
         geometry = Crops(index, aerial, run_windows, "north_up")
         first = run_windows[0]
-        gyro = load_gyro(index["runs"][run]["path"])
+        run_path = Path(index["runs"][run]["path"])
+        gyro_path = run_path if imu_root is None else imu_root / run
+        gyro = load_gyro(gyro_path)
+        selector = CausalSequenceSelector(**sequence_options) if sequence_matching else None
+        if capture_candidates or sequence_matching:
+            capture_start = perf_counter()
+            camera_timestamps = np.loadtxt(run_path / "image_left_color" / "timestamps.txt", ndmin=1)
+        if capture_candidates:
+            capture_rows = []
+            capture_seconds = perf_counter() - capture_start
         graph = RegistrationGraph(first["utm_en"], first["heading_rad"])
         vo = imu_vo = graph.pose
         schedule = PeriodicSchedule(args.gps_period_s)
@@ -183,6 +218,7 @@ def evaluate_closed_loop(index, ground_dir, aerial_dir, coarse_checkpoint, fine_
             timestamp = window["timestamp"]
             gps = schedule.due(timestamp)
             gyro_missing = False
+            vo_increment = None
             if previous is not None:
                 elapsed = timestamp - previous["timestamp"]
                 translation, rotation = relative_motion(previous["local_pose"], window["local_pose"])
@@ -193,7 +229,8 @@ def evaluate_closed_loop(index, ground_dir, aerial_dir, coarse_checkpoint, fine_
                     yaw_change = raw_yaw
                 if elapsed > 0.5:
                     segment += 1
-                vo = vo.compose(graph.gtsam.Pose2(float(translation[0]), -float(translation[1]), -raw_yaw))
+                vo_increment = (float(translation[0]), -float(translation[1]), -float(raw_yaw))
+                vo = vo.compose(graph.gtsam.Pose2(*vo_increment))
                 motion = graph.gtsam.Pose2(float(translation[0]), -float(translation[1]), -yaw_change)
                 imu_vo = imu_vo.compose(motion)
                 graph.advance(motion, elapsed, window["utm_en"] if gps else None)
@@ -204,6 +241,7 @@ def evaluate_closed_loop(index, ground_dir, aerial_dir, coarse_checkpoint, fine_
             registered = False
             distance = None
             result = None
+            fine_poses, fine_scores = np.empty((0, 3)), np.empty(0)
             if valid.any():
                 path = cache_path(ground_dir, window["id"])
                 bev = torch.from_numpy(load_cached_bev(path)[None]).to(device)
@@ -214,13 +252,29 @@ def evaluate_closed_loop(index, ground_dir, aerial_dir, coarse_checkpoint, fine_
                     aerial_embedding = coarse.encode_aerial(features[None])
                     scores = crop_scores(ground_embedding, aerial_embedding)[0].cpu().numpy()
                     descriptor = ground_descriptor(coarse, bev, window["heading_rad"], "north_up")
-                poses, scores = search_fine(fine, aerial, descriptor, candidates[valid], scores, prior[2], geometry.mpp,
-                                            top_k=top_k)
-                if len(poses):
-                    result = fine_posterior(poses, scores, geometry.mpp, temperature=calibration["temperature"],
-                                            covariance_scale=calibration["covariance_scale"])
-                    position = origin + resolution * result["xy_px"]
-                    registered, distance = graph.register(position, result["yaw_rad"], result["covariance_en_yaw"])
+                fine_poses, fine_scores = search_fine(
+                    fine, aerial, descriptor, candidates[valid], scores, prior[2], geometry.mpp,
+                    top_k=top_k, nms_radius_px=getattr(args, "nms_radius_px", 0))
+            selected_index = None
+            if capture_candidates or sequence_matching:
+                capture_start = perf_counter()
+                sequence_break = sequence_break_before(
+                    previous, window, camera_timestamps, index["settings"]["stride"],
+                    index["settings"]["max_frame_gap_s"])
+                fine_map_poses = candidate_map_poses(fine_poses, origin, resolution)
+                if capture_candidates:
+                    capture_seconds += perf_counter() - capture_start
+            if selector is not None:
+                independent_index = int(fine_scores.argmax()) if len(fine_scores) else None
+                selection_start = perf_counter()
+                selected_index = selector.select(fine_map_poses, fine_scores, vo_increment,
+                                                 break_before=sequence_break)
+                selection_seconds = perf_counter() - selection_start
+            if len(fine_poses):
+                result = fine_posterior(fine_poses, fine_scores, geometry.mpp, temperature=calibration["temperature"],
+                                        covariance_scale=calibration["covariance_scale"], candidate_index=selected_index)
+                position = origin + resolution * result["xy_px"]
+                registered, distance = graph.register(position, result["yaw_rad"], result["covariance_en_yaw"])
             rows.append({
                 "timestamp_s": timestamp, "segment_id": segment, "gps_reset": gps, "imu_fallback_to_vo": gyro_missing,
                 "gps_pose_en_yaw": [*window["utm_en"], window["heading_rad"]],
@@ -231,6 +285,30 @@ def evaluate_closed_loop(index, ground_dir, aerial_dir, coarse_checkpoint, fine_
                 "registration_candidate": None if result is None else [
                     *position.tolist(), result["yaw_rad"]],
             })
+            if selector is not None:
+                rows[-1].update({
+                    "window_id": window["id"], "frame_indices": window["frame_indices"],
+                    "sequence_break_before": sequence_break,
+                    "independent_registration_candidate": fine_map_poses[independent_index].tolist()
+                    if independent_index is not None else None,
+                    "online_sequence_candidate_changed": selected_index != independent_index,
+                    "online_sequence_history_size": selector.history_size,
+                    "online_sequence_compute_s": selection_seconds,
+                })
+            if capture_candidates:
+                capture_start = perf_counter()
+                capture_rows.append({
+                    "window_id": window["id"], "timestamp_s": timestamp, "frame_indices": window["frame_indices"],
+                    "sequence_break_before": sequence_break,
+                    "motion_forward_left_ccw": vo_increment,
+                    "reference_en_yaw": rows[-1]["gps_pose_en_yaw"],
+                    "baseline_en_yaw": rows[-1]["independent_registration_candidate"] if sequence_matching
+                    else rows[-1]["registration_candidate"],
+                    "search_prior_en_yaw": rows[-1]["search_prior_en_yaw"],
+                    "candidate_poses_en_yaw": fine_map_poses,
+                    "candidate_scores": fine_scores,
+                })
+                capture_seconds += perf_counter() - capture_start
             previous = window
         report["runs"][run] = {
             "windows": len(rows), "gps_factors": sum(row["gps_reset"] for row in rows),
@@ -240,5 +318,23 @@ def evaluate_closed_loop(index, ground_dir, aerial_dir, coarse_checkpoint, fine_
             "released_comparison": old_trajectory(args.old_results, run, rows),
         }
         write_json(Path(args.out) / f"{run}.json", rows)
+        if capture_candidates:
+            capture_start = perf_counter()
+            capture_path = Path(args.out) / "candidates" / f"{run}.jsonl"
+            write_candidate_capture(capture_path, {
+                "run": run, "split": split, "subset_id": index.get("subset_id"),
+                "window_index_id": metadata["index_id"],
+                "candidate_score_temperature": calibration["temperature"],
+                "coarse_checkpoint_sha256": fine_record["coarse_sha256"],
+                "fine_checkpoint": str(Path(fine_checkpoint).resolve()),
+                "fine_checkpoint_sha256": fine_checkpoint_sha256,
+                "coarse_top_k": top_k,
+                "coarse_nms_radius_px": getattr(args, "nms_radius_px", 0),
+                "gps_period_s": args.gps_period_s, "smoke": report["smoke"],
+                "imu_root": str(imu_root.resolve()) if imu_root is not None else None,
+                "search_prior_source": "sequence" if sequence_matching else "stock",
+            }, capture_rows)
+            report["runs"][run]["candidate_capture"] = str(capture_path)
+            report["runs"][run]["candidate_capture_seconds"] = capture_seconds + perf_counter() - capture_start
     write_json(Path(args.out) / "summary.json", report)
     return report

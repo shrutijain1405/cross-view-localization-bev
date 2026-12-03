@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
+import math
 from pathlib import Path
 
 
@@ -191,7 +192,7 @@ def evaluate_coarse(args):
         model, index, windows, args.ground_dir, aerial, ground["orientation"], device,
         args.eval_batch_size, args.workers, evaluation_seed(record["config"]["seed"], args.split), released=released,
         heading_error_degrees=record["config"]["rotation_degrees"], temperature=record["config"]["temperature"],
-        report_criteria=not v2 or args.split == "val",
+        report_criteria=not v2 or args.split == "val", nms_radius_px=args.nms_radius_px,
     )
     report["split"] = args.split
     report["released_comparator"] = None if released is None else released.identity
@@ -235,6 +236,19 @@ def closed_loop(args):
     report = evaluate_closed_loop(read_json(args.index), args.ground_dir, args.aerial_dir, args.coarse_checkpoint,
                                   args.fine_checkpoint, args.split, args)
     print(json.dumps(report, indent=2))
+
+
+def replay_candidates(args):
+    from aeromatch.retrain.sequence_replay import replay_sequence
+
+    report = replay_sequence(
+        args.captures, limit=args.shortlist_size, position_radius_m=args.position_radius_m,
+        heading_radius_rad=math.radians(args.heading_radius_deg), motion_weight=args.motion_weight,
+        translation_sigma_m=args.translation_sigma_m, heading_sigma_rad=math.radians(args.heading_sigma_deg),
+        lookback=args.lookback, lookahead=args.lookahead)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    print(f"Saved offline sequence report to {args.out}")
 
 
 def main():
@@ -305,6 +319,8 @@ def main():
         command.set_defaults(run=run)
         if name == "eval-coarse":
             command.add_argument("--checkpoint", type=Path, required=True)
+            command.add_argument("--nms-radius-px", type=float, default=0,
+                                 help="Inference only: suppress cells within this many map pixels of a better cell (0 = off)")
             command.add_argument("--limit-windows", type=int)
             command.add_argument("--split", choices=("train", "val", "test"), default="val")
             continue
@@ -338,10 +354,20 @@ def main():
         command.set_defaults(run=run)
         if name != "train-fine":
             command.add_argument("--fine-checkpoint", type=Path, required=True)
+            command.add_argument("--nms-radius-px", type=float, default=0,
+                                 help="Inference only: non-maximum suppression radius for the coarse candidates (0 = off)")
             command.add_argument("--split", choices=("train", "val", "test"), default="val")
         if name == "eval-closed-loop":
             command.add_argument("--gps-period-s", type=float, default=10.0)
+            command.add_argument("--sequence-matching", action="store_true",
+                                 help="Select each fine registration from the current and previous windows")
+            command.add_argument("--sequence-lookback", type=int, default=4)
+            command.add_argument("--sequence-motion-weight", type=float, default=0.15)
+            command.add_argument("--imu-root", type=Path, help="Read IMU data from this run root")
             command.add_argument("--limit-windows", type=int)
+            command.add_argument("--run-id", help="Evaluate just this manifest run from its first indexed window")
+            command.add_argument("--capture-candidates", action="store_true",
+                                 help="Save all fine hypotheses for offline replay alongside stock results")
             command.add_argument("--old-results", type=Path)
             continue
         command.add_argument("--workers", type=int, default=0)
@@ -357,6 +383,19 @@ def main():
             command.add_argument("--resume", action="store_true")
         else:
             command.add_argument("--predictions-out", type=Path)
+
+    replay = commands.add_parser("replay-sequence", help="Select a motion-consistent path from saved fine candidates")
+    replay.add_argument("--captures", type=Path, required=True, help="Candidate JSONL directory from eval-closed-loop")
+    replay.add_argument("--out", type=Path, required=True)
+    replay.add_argument("--shortlist-size", type=int, default=10)
+    replay.add_argument("--position-radius-m", type=float, default=2.0)
+    replay.add_argument("--heading-radius-deg", type=float, default=15.0)
+    replay.add_argument("--motion-weight", type=float, default=0.15)
+    replay.add_argument("--translation-sigma-m", type=float, default=1.0)
+    replay.add_argument("--heading-sigma-deg", type=float, default=15.0)
+    replay.add_argument("--lookback", type=int, help="Previous windows in each bounded replay search")
+    replay.add_argument("--lookahead", type=int, help="Future windows in each bounded replay search")
+    replay.set_defaults(run=replay_candidates)
 
     args = parser.parse_args()
     args.run(args)

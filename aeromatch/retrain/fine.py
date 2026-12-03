@@ -1,4 +1,5 @@
 import math
+from operator import index
 from pathlib import Path
 
 import numpy as np
@@ -7,6 +8,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from aeromatch.retrain.aerial import _sha256
+from aeromatch.retrain.metrics import nms_order
 from aeromatch.retrain.training import (
     Crops, autocast, eval_offsets, load_caches, make_loader, read_checkpoint,
     write_checkpoint, write_json,
@@ -83,15 +85,19 @@ def _fine_loss(model, coarse, windows, rows, bev, aerial, orientation, mpp, nega
 
 @torch.inference_mode()
 def search_fine(model, aerial, descriptor, coarse_centers_xy, coarse_scores, prior_heading_rad,
-                metres_per_pixel, *, top_k=5):
+                metres_per_pixel, *, top_k=5, nms_radius_px=0):
     coarse_xy = np.asarray(coarse_centers_xy, dtype=np.float64)
     coarse_scores = np.asarray(coarse_scores, dtype=np.float64)
     if coarse_xy.shape != (len(coarse_scores), 2) or top_k < 1 or metres_per_pixel <= 0:
         raise ValueError("Invalid coarse candidates or fine search parameters")
     keep = np.isfinite(coarse_scores) & np.isfinite(coarse_xy).all(axis=-1)
-    ranking = np.argsort(-coarse_scores[keep], kind="stable")[:top_k]
+    if nms_radius_px > 0:
+        ranking = nms_order(coarse_scores[keep], coarse_xy[keep], np.ones(int(keep.sum()), dtype=bool), top_k, nms_radius_px)
+    else:
+        ranking = np.argsort(-coarse_scores[keep], kind="stable")[:top_k]
     xy = coarse_xy[keep][ranking]
-    offsets = np.arange(-4, 5, 2, dtype=np.float64) / metres_per_pixel
+    reach_m = max(4, 2 * math.ceil(nms_radius_px * metres_per_pixel / 2))
+    offsets = np.arange(-reach_m, reach_m + 1, 2, dtype=np.float64) / metres_per_pixel
     dx, dy = np.meshgrid(offsets, offsets)
     xy = xy[:, None] + np.stack((dx, dy), axis=-1).reshape(1, -1, 2)
     xy = np.unique(xy.reshape(-1, 2), axis=0)
@@ -119,7 +125,7 @@ def _residual_en(candidate_poses, reference, metres_per_pixel):
     return residual
 
 
-def fine_posterior(poses, scores, metres_per_pixel, *, temperature, covariance_scale):
+def fine_posterior(poses, scores, metres_per_pixel, *, temperature, covariance_scale, candidate_index=None):
     poses = np.asarray(poses, dtype=np.float64)
     scores = np.asarray(scores, dtype=np.float64)
     if poses.shape != scores.shape + (3,) or scores.ndim != 1:
@@ -134,7 +140,13 @@ def fine_posterior(poses, scores, metres_per_pixel, *, temperature, covariance_s
     weights = (scores - scores.max()) / temperature
     weights = np.exp(weights)
     weights /= weights.sum()
-    best = poses[int(weights.argmax())]
+    if candidate_index is None:
+        candidate_index = int(weights.argmax())
+    else:
+        candidate_index = index(candidate_index)
+        if not 0 <= candidate_index < len(poses):
+            raise ValueError("Fine posterior candidate index is out of range")
+    best = poses[candidate_index]
     residuals = _residual_en(poses, best, metres_per_pixel)
     covariance = (residuals * weights[:, None]).T @ residuals
     covariance += np.diag([0.25 ** 2, 0.25 ** 2, np.deg2rad(2) ** 2])
@@ -146,7 +158,7 @@ def fine_posterior(poses, scores, metres_per_pixel, *, temperature, covariance_s
 
 @torch.inference_mode()
 def _search_split(model, coarse, index, windows, ground_dir, aerial, orientation, device, batch_size,
-                  workers, seed, top_k):
+                  workers, seed, top_k, nms_radius_px=0):
     loader = make_loader(windows, ground_dir, batch_size, workers, device)
     geometry = Crops(index, aerial, windows, orientation)
     heading_from_cache = geometry.headings.copy()
@@ -170,7 +182,7 @@ def _search_split(model, coarse, index, windows, ground_dir, aerial, orientation
         scores = scores.cpu().numpy()
         for i, row in enumerate(rows):
             result.append(search_fine(model, aerial, descriptor[i], candidates[i], scores[i],
-                                      priors[row], geometry.mpp, top_k=top_k))
+                                      priors[row], geometry.mpp, top_k=top_k, nms_radius_px=nms_radius_px))
     return result
 
 
@@ -421,10 +433,13 @@ def evaluate_fine(index, ground_dir, aerial_dir, coarse_checkpoint, fine_checkpo
     requested_top_k = getattr(args, "top_k", None)
     if requested_top_k is not None and requested_top_k != top_k:
         raise ValueError("Fine evaluation top-k differs from the calibrated search")
+    nms_radius_px = getattr(args, "nms_radius_px", 0)
     candidates = _search_split(model, coarse, index, windows, ground_dir, aerial, ground.get("orientation", "north_up"),
-                               device, args.batch_size, args.workers, args.seed, top_k)
+                               device, args.batch_size, args.workers, args.seed, top_k, nms_radius_px)
     mpp = abs(float(index["map"]["resolution_xy"][0]))
     report = _fine_report(windows, candidates, mpp, record["calibration"], getattr(args, "predictions_out", None))
+    if nms_radius_px > 0:
+        report.update(nms_radius_px=nms_radius_px, calibration_fitted_without_nms=True)
     limited = smoke or record["config"]["limited"]
     report.update(split=split, smoke=smoke, limited=limited, best_epoch=record["best_epoch"])
     if limited:

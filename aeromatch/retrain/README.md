@@ -41,11 +41,13 @@ Use the 50-step pilot to measure runtime before the full run. The trainer scores
 
 The joint experiment starts from coarse epoch 1. It optimizes the v2 coarse retrieval loss and the fine pose loss with equal weights. Both losses update the shared BEV encoder. The coarse and fine heads use learning rates of `1e-4` and `3e-4`, respectively. The image feature extractors remain fixed, so the original non-PCA caches serve both stages.
 
-The joint tools verify the source files from `56b3419`, the original v2 window index, the cached features, and the checkpoint identities. Use the verified caches for all 6,330 windows and set `COARSE_EPOCHS` to the directory containing the original `epoch-01.pt`, `epoch-02.pt`, and `epoch-06.pt`. Run the following from the repository root with `PY`, `OUT`, `INDEX`, `GROUND`, and `AERIAL` defined as above.
+The joint tools verify the source files from `56b3419`, the original v2 window index, the cached features, and the checkpoint identities. Use the verified caches for all 6,330 windows and set `COARSE_EPOCHS` to the directory containing the original `epoch-01.pt`, `epoch-02.pt`, and `epoch-06.pt`. Run the following from the repository root with `PY`, `OUT`, `INDEX`, `GROUND`, and `AERIAL` defined as above. Keep a separate checkout of the pinned source for these historical scripts so their source checksum checks can succeed.
 
 ```bash
 JOINT_TOOLS=aeromatch/retrain/joint_tools
-JOINT_INPUTS=(--repo . --index "$INDEX" --ground-dir "$GROUND" --aerial-dir "$AERIAL" --device cuda --workers 2)
+JOINT_BASELINE=$(mktemp -d)
+git worktree add --detach "$JOINT_BASELINE" 56b3419
+JOINT_INPUTS=(--repo "$JOINT_BASELINE" --index "$INDEX" --ground-dir "$GROUND" --aerial-dir "$AERIAL" --device cuda --workers 2)
 INITIAL_COARSE="$COARSE_EPOCHS/epoch-01.pt"
 
 "$PY" "$JOINT_TOOLS/shortlist.py" "${JOINT_INPUTS[@]}" --checkpoint-dir "$COARSE_EPOCHS" --out "$OUT/shortlist.json"
@@ -57,3 +59,27 @@ INITIAL_COARSE="$COARSE_EPOCHS/epoch-01.pt"
 The run saves paired weights for every epoch under `epochs/`, optimizer state in `last.pt`, and the selected pair as `best-coarse.pt` and `best-fine.pt`. Use `--resume` with the same full run settings and output directory to resume from `last.pt`. The 3,259 original validation and test windows form the pooled validation set used for checkpoint selection, calibration, and the final comparison. The reported localization metrics describe this validation pool.
 
 For a run created with a different copy of the training script, pass that exact file to `summarize-joint.py --runner` to verify its recorded checksum.
+
+
+## Motion-consistent path recovery
+
+Use an indexed split, its matching north-up ground and aerial caches, and a paired coarse checkpoint and calibrated fine checkpoint. The two evaluation modes use the same visual model and require no retraining. Input runs need the indexed camera timestamps, TartanVO poses, and NovAtel IMU data. Use `--imu-root` if the IMU directories are stored separately from the indexed drives.
+
+Run the baseline once with candidate capture. Replay reuses the saved scores and poses, with four previous windows and three future windows per target in this example. Set `--motion-weight 0` to check that replay selects the independent visual winners. Omit both lag flags to solve over each full contiguous sequence. Replay scores the candidate selections in the baseline captures, so it leaves the search priors fixed.
+
+```bash
+SPLIT=test
+COARSE=/path/to/coarse.pt
+FINE=/path/to/fine.pt
+RECOVERY_OUT="$OUT/path-recovery/$SPLIT"
+COMMON=(--index "$INDEX" --ground-dir "$GROUND" --aerial-dir "$AERIAL" --coarse-checkpoint "$COARSE" --fine-checkpoint "$FINE" --split "$SPLIT" --device cpu)
+
+"$PY" -m aeromatch.retrain eval-closed-loop "${COMMON[@]}" --out "$RECOVERY_OUT/baseline" --capture-candidates
+"$PY" -m aeromatch.retrain replay-sequence --captures "$RECOVERY_OUT/baseline/candidates" --out "$RECOVERY_OUT/fixed-lag.json" --lookback 4 --lookahead 3
+```
+
+For closed-loop evaluation with no future windows, enable causal sequence matching. It selects a current pose using the current window and up to four earlier windows. The selected pose then passes through the existing registration gate, and any accepted registration can affect subsequent search priors. Both closed-loop runs use the same GPS schedule. Repeat the commands with `SPLIT=train` or `SPLIT=val` to evaluate those splits.
+
+```bash
+"$PY" -m aeromatch.retrain eval-closed-loop "${COMMON[@]}" --out "$RECOVERY_OUT/causal" --sequence-matching --sequence-lookback 4 --sequence-motion-weight 0.15
+```

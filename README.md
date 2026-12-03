@@ -30,4 +30,4 @@ poetry install
 
 ## Baseline retraining
 
-The [BEVLoc retraining guide](aeromatch/retrain/README.md) covers dataset preparation, feature caching and coarse matcher evaluation on TartanDrive 2.0.
+The [BEVLoc retraining guide](aeromatch/retrain/README.md) covers dataset preparation, feature caching, coarse matcher evaluation, and [motion-consistent path recovery](aeromatch/retrain/README.md#motion-consistent-path-recovery) on TartanDrive 2.0.

@@ -259,8 +259,9 @@ def validate_v2_index(index):
     if index["validation_holdout_run"] is not None or index["validation_spatial_buffer_m"] != 0:
         raise ValueError("The v2 protocol uses the official validation drives and reports their overlap")
     membership = index["source_membership"]
-    if len(membership["train"]) != 10 or len(membership["val"]) != 2 or len(membership["test"]) <= 3:
-        raise ValueError("The v2 protocol requires 10 training, 2 validation, and more than 3 test runs")
+    sizes = tuple(len(membership[split]) for split in ("train", "val", "test"))
+    if sizes != (15, 2, 3) and not (sizes[:2] == (10, 2) and sizes[2] > 3):
+        raise ValueError("The v2 protocol requires 15 training, 2 validation, and 3 test runs (or the first 10 / 2 / more than 3 subset)")
     if "turnpike_flat_2023-09-12-13-42-26" in membership["test"]:
         raise ValueError("The v2 test split excludes the Turnpike run")
     for split, runs in membership.items():

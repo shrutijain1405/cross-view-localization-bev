@@ -27,7 +27,24 @@ def random_recall(hits, valid):
     return result
 
 
-def ranked_hits(hits, scores, valid):
+def nms_order(scores, candidates, valid, count, radius_px):
+    keep = []
+    for i in np.argsort(np.where(valid, -scores, np.inf), kind="stable"):
+        if not valid[i] or len(keep) == count:
+            break
+        if all(np.abs(candidates[i] - candidates[j]).max() > radius_px for j in keep):
+            keep.append(int(i))
+    return keep
+
+
+def ranked_hits(hits, scores, valid, candidates=None, nms_radius_px=0):
+    if nms_radius_px > 0:
+        picked = np.zeros((len(hits), max(RECALL_K)), dtype=bool)
+        for row in range(len(hits)):
+            keep = nms_order(scores[row], candidates[row], valid[row], max(RECALL_K), nms_radius_px)
+            picked[row, :len(keep)] = hits[row][keep]
+        cumulative = np.maximum.accumulate(picked, axis=1)
+        return {str(k): cumulative[:, k - 1] for k in RECALL_K}
     order = np.argsort(np.where(valid, -scores, np.inf), axis=1, kind="stable")[:, :max(RECALL_K)]
     cumulative = np.maximum.accumulate(np.take_along_axis(hits, order, axis=1), axis=1)
     return {str(k): cumulative[:, min(k, order.shape[1]) - 1] for k in RECALL_K}
