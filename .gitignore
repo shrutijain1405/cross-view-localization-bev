@@ -4,3 +4,9 @@
 __pycache__/
 .pytest_cache/
 *.pyc
+/results/
+/checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
